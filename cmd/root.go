@@ -22,13 +22,14 @@ import (
 	"gss.co.id/ovpn-radius/internal/pki"
 	"gss.co.id/ovpn-radius/internal/plugin"
 	"gss.co.id/ovpn-radius/internal/portal"
+	"gss.co.id/ovpn-radius/internal/preflight"
 	radiusclient "gss.co.id/ovpn-radius/internal/radius"
 	"gss.co.id/ovpn-radius/internal/store"
 )
 
 var (
 	envFileFlag string
-	version     = "0.2.0"
+	version     = "0.2.1"
 )
 
 var rootCmd = &cobra.Command{
@@ -56,6 +57,7 @@ func init() {
 		newDisconnectCmd(),
 		newPKICmd(),
 		newMigrateCmd(),
+		newPreflightCmd(),
 		newEnvCmd(),
 	)
 }
@@ -148,6 +150,24 @@ func newServeCmd() *cobra.Command {
 
 			syncCtx, cancelSync := context.WithCancel(ctx)
 			defer cancelSync()
+			if n, err := pgStore.CleanupAbandonedSessions(syncCtx, store.DefaultConnectingSessionTTL); err == nil && n > 0 {
+				log.Infof("serve: cleaned up %d abandoned pre-connect session(s) on startup", n)
+			}
+			// Always prune abandoned pre-connect rows periodically, even when OpenVPN management is unconfigured.
+			go func() {
+				ticker := time.NewTicker(30 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-syncCtx.Done():
+						return
+					case <-ticker.C:
+						if _, err := pgStore.CleanupAbandonedSessions(syncCtx, store.DefaultConnectingSessionTTL); err != nil {
+							log.Debugf("cleanup: %v", err)
+						}
+					}
+				}
+			}()
 			if cfg.OpenVPN.InterimSyncSeconds > 0 && cfg.OpenVPN.ManagementAddress != "" {
 				go func() {
 					interval := time.Duration(cfg.OpenVPN.InterimSyncSeconds) * time.Second
@@ -241,11 +261,13 @@ func newAuthWorkerCmd() *cobra.Command {
 			ctx := cmd.Context()
 			cfg, pgStore, _, err := loadRuntime(ctx, false, true)
 			if err != nil {
-				_ = plugin.WriteDeferredResult(
+				if werr := plugin.WriteDeferredResult(
 					strings.TrimSpace(os.Getenv("auth_control_file")),
 					strings.TrimSpace(os.Getenv("auth_failed_reason_file")),
 					plugin.AuthDecision{Accepted: false, Reason: "Authentication backend unavailable"},
-				)
+				); werr != nil {
+					log.Errorf("auth-worker: failed to write deferred failure result: %v", werr)
+				}
 				_ = os.Remove(args[0])
 				return err
 			}
@@ -490,6 +512,61 @@ func newMigrateCmd() *cobra.Command {
 			return nil
 		},
 	}
+}
+
+func newPreflightCmd() *cobra.Command {
+	var tmpDir string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "preflight",
+		Short: "Verify RLIMIT_NPROC, env file, database, OpenVPN tmp-dir, management socket, and PQC readiness",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			opts := preflight.Options{
+				EnvFile: envFileFlag,
+				TmpDir:  tmpDir,
+			}
+			cfg, pgStore, _, loadErr := loadRuntime(ctx, false, true)
+			if loadErr == nil {
+				defer pgStore.Close()
+				opts.Config = cfg
+				opts.Store = pgStore
+				opts.Mgmt = openvpn.NewManagementClient(cfg.OpenVPN.ManagementNetwork, cfg.OpenVPN.ManagementAddress, cfg.OpenVPN.ManagementPassword)
+				opts.PKI = pki.NewManager(cfg.PKI, cfg.OpenVPN, pgStore)
+			} else {
+				opts.PKI = pki.NewManager(config.DefaultConfig().PKI, config.DefaultConfig().OpenVPN, nil)
+			}
+
+			rep := preflight.Run(ctx, opts)
+			if loadErr != nil {
+				rep.Checks = append(rep.Checks, preflight.CheckResult{
+					Name:    "runtime_load",
+					Status:  "FAIL",
+					Summary: fmt.Sprintf("Failed to load runtime config/database: %v", loadErr),
+				})
+				rep.Failed++
+			}
+
+			if asJSON {
+				enc, _ := json.MarshalIndent(rep, "", "  ")
+				fmt.Println(string(enc))
+			} else {
+				for _, c := range rep.Checks {
+					fmt.Printf("[%-4s] %-20s %s\n", c.Status, c.Name, c.Summary)
+					if c.Detail != "" && c.Status != "OK" {
+						fmt.Printf("       -> %s\n", c.Detail)
+					}
+				}
+			}
+			if rep.Failed > 0 {
+				return fmt.Errorf("preflight failed with %d error(s), %d warning(s)", rep.Failed, rep.Warned)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&tmpDir, "tmp-dir", "", "OpenVPN hook temp dir to check (default: /run/openvpn/tmp if present)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output preflight report as JSON")
+	return cmd
 }
 
 func newEnvCmd() *cobra.Command {

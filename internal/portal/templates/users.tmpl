@@ -3,125 +3,148 @@
   <div class="page-header">
     <div>
       <h2>VPN Users</h2>
-      <div class="page-sub">Enable, disable, or archive VPN access with immediate RFC 5176 disconnect — reactivate archived users anytime.</div>
+      <div class="page-sub">Manage OpenVPN client access, static IP policies, and active tunnel enforcement. Portal admins are managed separately under Admin Accounts.</div>
     </div>
     <div class="actions">
-      <input type="search" name="q" value="{{.Query}}" class="input-sm" placeholder="Filter username, name, IP..."
-        hx-get="/ui/users?status={{urlquery .StatusFilter}}" hx-trigger="keyup delay:300ms" hx-target="#users-panel" hx-swap="outerHTML">
+      <input id="users-search-input" type="search" name="q" value="{{.Query}}" class="input-sm" placeholder="Search username, name, IP..."
+        hx-get="/ui/users?partial=results" hx-include="#users-status-filter" hx-trigger="input,keyup delay:300ms" hx-target="#users-results" hx-swap="outerHTML">
+      <button type="button" class="btn btn-primary" data-toggle-target="add-vpn-user-card" aria-expanded="{{if .OpenCreate}}true{{else}}false{{end}}">
+        + Add VPN user
+      </button>
     </div>
   </div>
 
-  {{if .Message}}<div class="alert alert-ok">{{.Message}}</div>{{end}}
-  {{if .Error}}<div class="alert alert-error">{{.Error}}</div>{{end}}
+  {{if .Message}}<div class="alert alert-ok" role="status">{{.Message}}</div>{{end}}
+  {{if .Error}}<div class="alert alert-error" role="alert">{{.Error}}</div>{{end}}
 
-  <div class="card mb">
-    <details {{if .OpenCreate}}open{{end}}>
-      <summary>+ Add New VPN User</summary>
-      <form class="form-grid mt" hx-post="/ui/users" hx-target="#users-panel" hx-swap="outerHTML">
-        <input type="hidden" name="status_filter" value="{{.StatusFilter}}">
-        <label>Username <input type="text" name="username" required placeholder="alice"></label>
-        <label>Auth Source
-          <select name="auth_source">
-            <option value="local">Local (PostgreSQL)</option>
-            <option value="ldap">LDAP / AD / OpenLDAP</option>
-          </select>
-        </label>
-        <label>Password (local users) <input type="password" name="password" placeholder="Required for local user"></label>
-        <label>Full Name <input type="text" name="full_name" placeholder="Alice Tan"></label>
-        <label>Email <input type="email" name="email" placeholder="alice@example.com"></label>
-        <label>Static VPN IP (Framed-IP) <input type="text" name="framed_ip" placeholder="10.8.0.50"></label>
-        <label>Session Timeout (sec) <input type="number" name="session_timeout" value="0"></label>
-        <label>Max Simultaneous Sessions <input type="number" name="max_sessions" value="1"></label>
-        <label>Class / Group Tag <input type="text" name="class_name" placeholder="engineering"></label>
-        <label>Notes <input type="text" name="notes" placeholder="Optional notes"></label>
-        <div class="full actions">
-          <button type="submit" class="btn btn-primary">Create User</button>
+  <div id="add-vpn-user-card" class="card mb" {{if not .OpenCreate}}hidden{{end}}>
+    <div class="card-head">
+      <div>
+        <h3>Add VPN user</h3>
+        <div class="card-desc">Creates an OpenVPN client identity. Does not grant portal administrator access.</div>
+      </div>
+    </div>
+    <form class="form-grid" hx-post="/ui/users" hx-include="#users-status-filter" hx-target="#users-panel" hx-swap="outerHTML">
+      <label>Username <input type="text" name="username" required placeholder="alice"></label>
+      <label>Auth source
+        <select name="auth_source">
+          <option value="local">Local (PostgreSQL)</option>
+          <option value="ldap">LDAP / AD / OpenLDAP</option>
+        </select>
+      </label>
+      <label>Password (local users)
+        <div class="pw-wrap">
+          <input id="new-vpn-user-pw" type="password" name="password" placeholder="Required for local user">
+          <button type="button" class="pw-toggle" data-toggle-password="new-vpn-user-pw" aria-pressed="false" aria-label="Show VPN user password">Show</button>
         </div>
-      </form>
-    </details>
+      </label>
+      <label>Full name <input type="text" name="full_name" placeholder="Alice Tan"></label>
+      <label>Email <input type="email" name="email" placeholder="alice@example.com"></label>
+      <label>Static VPN IP (Framed-IP) <input type="text" name="framed_ip" placeholder="10.8.0.50"></label>
+      <label>Session timeout (seconds, 0 = no limit) <input type="number" name="session_timeout" value="0" min="0"></label>
+      <label>Max simultaneous sessions <input type="number" name="max_sessions" value="1" min="0"></label>
+      <label>Class / Group tag <input type="text" name="class_name" placeholder="engineering"></label>
+      <label>Notes <input type="text" name="notes" placeholder="Optional notes"></label>
+      <div class="full actions">
+        <button type="submit" class="btn btn-primary" data-pending-text="Creating…">Create VPN user</button>
+      </div>
+    </form>
   </div>
 
+  {{template "users_results.tmpl" .}}
+</div>
+{{end}}
+
+{{define "users_results.tmpl"}}
+<div id="users-results">
+  <input id="users-status-filter" type="hidden" name="status" value="{{.StatusFilter}}">
   <div class="card">
     <div class="card-head">
-      <div class="pill-bar" role="tablist">
-        <button class="pill {{if or (eq .StatusFilter "") (eq .StatusFilter "non_archived")}}active{{end}}"
-          hx-get="/ui/users?status=non_archived" hx-target="#users-panel" hx-swap="outerHTML">Active &amp; Disabled</button>
-        <button class="pill {{if eq .StatusFilter "active"}}active{{end}}"
-          hx-get="/ui/users?status=active" hx-target="#users-panel" hx-swap="outerHTML">Active Only</button>
-        <button class="pill {{if eq .StatusFilter "disabled"}}active{{end}}"
-          hx-get="/ui/users?status=disabled" hx-target="#users-panel" hx-swap="outerHTML">Disabled</button>
-        <button class="pill {{if eq .StatusFilter "archived"}}active{{end}}"
-          hx-get="/ui/users?status=archived" hx-target="#users-panel" hx-swap="outerHTML">Archived</button>
-        <button class="pill {{if eq .StatusFilter "all"}}active{{end}}"
-          hx-get="/ui/users?status=all" hx-target="#users-panel" hx-swap="outerHTML">All Users</button>
+      <div class="pill-bar" role="tablist" aria-label="Filter VPN users by status">
+        <button type="button" class="pill {{if or (eq .StatusFilter "") (eq .StatusFilter "non_archived")}}active{{end}}"
+          hx-get="/ui/users?partial=results&status=non_archived" hx-include="#users-search-input" hx-target="#users-results" hx-swap="outerHTML">Active &amp; Disabled</button>
+        <button type="button" class="pill {{if eq .StatusFilter "active"}}active{{end}}"
+          hx-get="/ui/users?partial=results&status=active" hx-include="#users-search-input" hx-target="#users-results" hx-swap="outerHTML">Active</button>
+        <button type="button" class="pill {{if eq .StatusFilter "disabled"}}active{{end}}"
+          hx-get="/ui/users?partial=results&status=disabled" hx-include="#users-search-input" hx-target="#users-results" hx-swap="outerHTML">Disabled</button>
+        <button type="button" class="pill {{if eq .StatusFilter "archived"}}active{{end}}"
+          hx-get="/ui/users?partial=results&status=archived" hx-include="#users-search-input" hx-target="#users-results" hx-swap="outerHTML">Archived</button>
+        <button type="button" class="pill {{if eq .StatusFilter "all"}}active{{end}}"
+          hx-get="/ui/users?partial=results&status=all" hx-include="#users-search-input" hx-target="#users-results" hx-swap="outerHTML">All</button>
       </div>
-      <span class="badge">{{len .Users}} user(s)</span>
+      <span class="badge badge-neutral">{{len .Users}} user(s)</span>
     </div>
 
-    <div class="table-wrap">
+    <div class="table-wrap table-cards">
       <table class="table">
         <thead>
           <tr>
-            <th>User</th><th>Source</th><th>Full Name</th><th>Static IP</th>
-            <th>Limits</th><th>Status</th><th>Actions</th>
+            <th>User</th><th>Source</th><th>Static IP</th>
+            <th>Session Policy</th><th>Status</th><th>Actions</th>
           </tr>
         </thead>
         <tbody>
           {{range .Users}}
           <tr>
-            <td>
+            <td class="mobile-primary" data-label="User">
               <div style="display:flex;align-items:center;gap:10px">
-                <span class="avatar">{{initials .Username}}</span>
+                <span class="avatar" aria-hidden="true">{{initials .Username}}</span>
                 <div>
                   <a href="/ui/users/{{.ID}}" hx-get="/ui/users/{{.ID}}" hx-target="#page-content" hx-push-url="true"><strong>{{.Username}}</strong></a>
-                  {{if .Email}}<div class="muted" style="font-size:11.5px">{{.Email}}</div>{{end}}
+                  <div class="muted" style="font-size:12px">{{if .FullName}}{{.FullName}}{{end}}{{if and .FullName .Email}} · {{end}}{{if .Email}}{{.Email}}{{end}}</div>
                 </div>
               </div>
             </td>
-            <td><span class="badge {{if eq .AuthSource "ldap"}}badge-blue{{end}}">{{.AuthSource}}</span></td>
-            <td>{{if .FullName}}{{.FullName}}{{else}}<span class="muted">-</span>{{end}}</td>
-            <td>{{if .FramedIP}}<span class="mono-pill">{{.FramedIP}}</span>{{else}}<span class="muted">Pool</span>{{end}}</td>
-            <td class="muted">{{if .MaxSessions}}Max {{.MaxSessions}}{{else}}∞{{end}}{{if .SessionTimeout}} · {{.SessionTimeout}}s{{end}}</td>
-            <td>
-              {{if eq .Status "active"}}<span class="badge badge-green"><span class="badge-dot"></span>Active</span>
-              {{else if eq .Status "disabled"}}<span class="badge badge-amber"><span class="badge-dot"></span>Disabled</span>
-              {{else if eq .Status "archived"}}<span class="badge badge-red"><span class="badge-dot"></span>Archived</span>
+            <td data-label="Source"><span class="badge {{if eq .AuthSource "ldap"}}badge-blue{{else}}badge-neutral{{end}}">{{.AuthSource}}</span></td>
+            <td data-label="Static IP">{{if .FramedIP}}<span class="mono-pill">{{.FramedIP}}</span>{{else}}<span class="muted">Pool</span>{{end}}</td>
+            <td data-label="Policy" class="muted">{{if .MaxSessions}}Max {{.MaxSessions}}{{else}}Unlimited{{end}}{{if gt .SessionTimeout 0}} · {{fmtDuration .SessionTimeout}}{{end}}</td>
+            <td data-label="Status">
+              {{if eq .Status "active"}}<span class="badge badge-green"><span class="badge-dot" aria-hidden="true"></span>Active</span>
+              {{else if eq .Status "disabled"}}<span class="badge badge-amber"><span class="badge-dot" aria-hidden="true"></span>Disabled</span>
+              {{else if eq .Status "archived"}}<span class="badge badge-red"><span class="badge-dot" aria-hidden="true"></span>Archived</span>
               {{end}}
             </td>
-            <td class="actions">
+            <td data-label="Actions" class="actions">
               <a class="btn btn-sm btn-outline" href="/ui/users/{{.ID}}" hx-get="/ui/users/{{.ID}}" hx-target="#page-content" hx-push-url="true">Details</a>
-              {{if eq .Status "active"}}
-                <button class="btn btn-sm btn-warn"
-                  hx-post="/ui/users/{{.ID}}/disable?status={{urlquery $.StatusFilter}}"
-                  hx-target="#users-panel" hx-swap="outerHTML">Disable</button>
-                <button class="btn btn-sm btn-danger"
-                  hx-post="/ui/users/{{.ID}}/archive?status={{urlquery $.StatusFilter}}"
-                  hx-confirm="Archive user '{{.Username}}' and disconnect active sessions?"
-                  hx-target="#users-panel" hx-swap="outerHTML">Archive</button>
-                <button class="btn btn-sm btn-outline"
-                  hx-post="/ui/users/{{.ID}}/disconnect?status={{urlquery $.StatusFilter}}"
-                  hx-target="#users-panel" hx-swap="outerHTML">Kick</button>
-              {{else if eq .Status "disabled"}}
-                <button class="btn btn-sm btn-success"
-                  hx-post="/ui/users/{{.ID}}/activate?status={{urlquery $.StatusFilter}}"
-                  hx-target="#users-panel" hx-swap="outerHTML">Enable VPN</button>
-                <button class="btn btn-sm btn-danger"
-                  hx-post="/ui/users/{{.ID}}/archive?status={{urlquery $.StatusFilter}}"
-                  hx-confirm="Archive user '{{.Username}}'?"
-                  hx-target="#users-panel" hx-swap="outerHTML">Archive</button>
-              {{else}}
-                <button class="btn btn-sm btn-success"
-                  hx-post="/ui/users/{{.ID}}/activate?status={{urlquery $.StatusFilter}}"
-                  hx-target="#users-panel" hx-swap="outerHTML">Make Active Again</button>
-                <button class="btn btn-sm btn-ghost"
-                  hx-delete="/ui/users/{{.ID}}?status={{urlquery $.StatusFilter}}"
-                  hx-confirm="Permanently delete archived user '{{.Username}}'?"
-                  hx-target="#users-panel" hx-swap="outerHTML">Delete</button>
-              {{end}}
+              <details class="action-menu">
+                <summary aria-label="Actions for {{.Username}}">Actions</summary>
+                <div class="action-menu-list" role="menu">
+                  {{if eq .Status "active"}}
+                    <button type="button" class="action-menu-item" role="menuitem"
+                      hx-post="/ui/users/{{.ID}}/disconnect?status={{urlquery $.StatusFilter}}"
+                      hx-confirm="Disconnect all active VPN tunnels for '{{.Username}}' via RFC 5176? The user remains enabled."
+                      hx-target="#users-panel" hx-swap="outerHTML">Disconnect tunnels</button>
+                    <button type="button" class="action-menu-item warn" role="menuitem"
+                      hx-post="/ui/users/{{.ID}}/disable?status={{urlquery $.StatusFilter}}"
+                      hx-confirm="Disable VPN access for '{{.Username}}' and disconnect all active tunnels?"
+                      hx-target="#users-panel" hx-swap="outerHTML">Disable VPN</button>
+                    <button type="button" class="action-menu-item danger" role="menuitem"
+                      hx-post="/ui/users/{{.ID}}/archive?status={{urlquery $.StatusFilter}}"
+                      hx-confirm="Archive '{{.Username}}' and disconnect all active VPN tunnels? You can reactivate this account later."
+                      hx-target="#users-panel" hx-swap="outerHTML">Archive user</button>
+                  {{else if eq .Status "disabled"}}
+                    <button type="button" class="action-menu-item success" role="menuitem"
+                      hx-post="/ui/users/{{.ID}}/activate?status={{urlquery $.StatusFilter}}"
+                      hx-target="#users-panel" hx-swap="outerHTML">Enable VPN</button>
+                    <button type="button" class="action-menu-item danger" role="menuitem"
+                      hx-post="/ui/users/{{.ID}}/archive?status={{urlquery $.StatusFilter}}"
+                      hx-confirm="Archive disabled user '{{.Username}}'? History is preserved."
+                      hx-target="#users-panel" hx-swap="outerHTML">Archive user</button>
+                  {{else}}
+                    <button type="button" class="action-menu-item success" role="menuitem"
+                      hx-post="/ui/users/{{.ID}}/activate?status={{urlquery $.StatusFilter}}"
+                      hx-target="#users-panel" hx-swap="outerHTML">Make active again</button>
+                    <button type="button" class="action-menu-item danger" role="menuitem"
+                      hx-delete="/ui/users/{{.ID}}?status={{urlquery $.StatusFilter}}"
+                      hx-confirm="Permanently delete archived VPN user '{{.Username}}'? This action cannot be undone."
+                      hx-target="#users-panel" hx-swap="outerHTML">Delete permanently</button>
+                  {{end}}
+                </div>
+              </details>
             </td>
           </tr>
           {{else}}
-          <tr><td colspan="7" class="muted">No users found for this filter.</td></tr>
+          <tr><td colspan="6" class="muted">No VPN users match this filter.</td></tr>
           {{end}}
         </tbody>
       </table>

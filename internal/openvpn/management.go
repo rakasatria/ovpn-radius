@@ -367,3 +367,101 @@ func matchesClientStrict(cl ClientInfo, username, realAddress, framedIP string) 
 	}
 	return true
 }
+
+// ClientTarget identifies a specific OpenVPN tunnel instance for positive closure verification.
+type ClientTarget struct {
+	ClientID       string // OpenVPN numeric CID
+	RealAddress    string // untrusted_ip:untrusted_port
+	VirtualAddress string // Framed-IP-Address
+	Username       string // VPN username / CommonName
+}
+
+// IsEmpty reports whether no identifying fields are set.
+func (t ClientTarget) IsEmpty() bool {
+	return strings.TrimSpace(t.ClientID) == "" &&
+		strings.TrimSpace(t.RealAddress) == "" &&
+		strings.TrimSpace(t.VirtualAddress) == "" &&
+		strings.TrimSpace(t.Username) == ""
+}
+
+// MatchesClient reports whether cl represents the same targeted OpenVPN tunnel.
+func MatchesClient(cl ClientInfo, t ClientTarget) bool {
+	if t.IsEmpty() {
+		return false
+	}
+	cid := strings.TrimSpace(t.ClientID)
+	realAddr := strings.TrimSpace(t.RealAddress)
+	virtAddr := strings.TrimSpace(t.VirtualAddress)
+	user := strings.TrimSpace(t.Username)
+
+	if cid != "" && cl.ClientID != "" {
+		return cl.ClientID == cid
+	}
+	if realAddr != "" && cl.RealAddress == realAddr {
+		return true
+	}
+	userMatches := func() bool {
+		return user != "" && (cl.Username == user || (cl.Username == "" && cl.CommonName == user))
+	}
+	if virtAddr != "" {
+		if cl.VirtualAddress == virtAddr && (user == "" || userMatches()) {
+			return true
+		}
+		if cl.VirtualAddress == "" && cid == "" && realAddr == "" && userMatches() {
+			return true
+		}
+		return false
+	}
+	if cid == "" && realAddr == "" && userMatches() {
+		return true
+	}
+	return false
+}
+
+// ConfirmClientClosed polls killer.ListClients in a bounded loop and returns nil ONLY when
+// ListClients succeeds AND no connected client entry still matches target.
+// Any management read failure or still-present entry returns a non-nil error.
+func ConfirmClientClosed(ctx context.Context, killer Killer, target ClientTarget, maxChecks int, pollDelay time.Duration) error {
+	if killer == nil {
+		return errors.New("openvpn management killer is nil")
+	}
+	if target.IsEmpty() {
+		return errors.New("empty client target for closure verification")
+	}
+	if maxChecks <= 0 {
+		maxChecks = 3
+	}
+	if pollDelay <= 0 {
+		pollDelay = 35 * time.Millisecond
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < maxChecks; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(pollDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return fmt.Errorf("closure verification cancelled: %w", ctx.Err())
+			case <-timer.C:
+			}
+		}
+		clients, err := killer.ListClients(ctx)
+		if err != nil {
+			lastErr = fmt.Errorf("management status read failed: %w", err)
+			continue
+		}
+		stillAlive := false
+		for _, cl := range clients {
+			if MatchesClient(cl, target) {
+				stillAlive = true
+				break
+			}
+		}
+		if !stillAlive {
+			return nil
+		}
+		lastErr = errors.New("target tunnel still listed in management status")
+	}
+	return lastErr
+}

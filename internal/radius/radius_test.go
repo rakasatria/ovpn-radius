@@ -352,3 +352,210 @@ func TestRadiusClientBlastRadiusPhoneWaitChallengeStateAndRFC5176(t *testing.T) 
 		t.Fatalf("unknown Acct-Session-Id must NEVER disconnect bob: live=%+v", liveClientsAfter)
 	}
 }
+
+type flakyClosureKiller struct {
+	mu         sync.Mutex
+	tunnels    map[string]openvpn.ClientInfo
+	listErr    error
+	leaveAlive bool
+	forceZero  bool
+}
+
+func (f *flakyClosureKiller) DisconnectClient(_ context.Context, cid, username, realAddr, framedIP string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.forceZero {
+		return 0, nil
+	}
+	killed := 0
+	for id, cl := range f.tunnels {
+		if cid != "" && id != cid {
+			continue
+		}
+		if realAddr != "" && cl.RealAddress != realAddr {
+			continue
+		}
+		if framedIP != "" && cl.VirtualAddress != framedIP {
+			continue
+		}
+		if username != "" && cl.Username != username && cl.CommonName != username {
+			continue
+		}
+		killed++
+		if !f.leaveAlive {
+			delete(f.tunnels, id)
+		}
+	}
+	return killed, nil
+}
+
+func (f *flakyClosureKiller) ListClients(_ context.Context) ([]openvpn.ClientInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	out := make([]openvpn.ClientInfo, 0, len(f.tunnels))
+	for _, cl := range f.tunnels {
+		out = append(out, cl)
+	}
+	return out, nil
+}
+
+func TestRFC5176DASRequiresPositiveClosureEvidence(t *testing.T) {
+	ctx := context.Background()
+	const secret = "qa6-das-secret"
+
+	var acctMu sync.Mutex
+	var stopCount int
+	acctSrv, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer acctSrv.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := acctSrv.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			req, err := radius.Parse(buf[:n], []byte(secret))
+			if err != nil {
+				continue
+			}
+			if rfc2866.AcctStatusType_Get(req) == rfc2866.AcctStatusType_Value_Stop {
+				acctMu.Lock()
+				stopCount++
+				acctMu.Unlock()
+			}
+			resp := req.Response(radius.CodeAccountingResponse)
+			raw, _ := resp.Encode()
+			_, _ = acctSrv.WriteTo(raw, addr)
+		}
+	}()
+
+	srvInfo := config.ServerInfoConfig{Identifier: "ovpn-qa6", IpAddress: "127.0.0.1"}
+	radClient := NewClient(config.RadiusConfig{
+		Enabled:        true,
+		TimeoutSeconds: 2,
+		Retries:        1,
+		Accounting: config.RadiusEndpoint{
+			Server: acctSrv.LocalAddr().String(), Secret: secret,
+		},
+	}, srvInfo)
+
+	st := store.NewMemoryStore()
+	_, _ = st.StartSession(ctx, &store.Session{
+		AcctSessionID: "sess-target", OpenVPNCID: "20", ClientID: "198.51.100.20:40001",
+		Username: "alice", FramedIP: "10.8.0.20",
+	})
+	_, _ = st.StartSession(ctx, &store.Session{
+		AcctSessionID: "sess-peer", OpenVPNCID: "21", ClientID: "198.51.100.21:40002",
+		Username: "carol", FramedIP: "10.8.0.21",
+	})
+
+	killer := &flakyClosureKiller{
+		tunnels: map[string]openvpn.ClientInfo{
+			"20": {ClientID: "20", Username: "alice", CommonName: "alice", RealAddress: "198.51.100.20:40001", VirtualAddress: "10.8.0.20"},
+			"21": {ClientID: "21", Username: "carol", CommonName: "carol", RealAddress: "198.51.100.21:40002", VirtualAddress: "10.8.0.21"},
+		},
+	}
+
+	dasConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dasConn.Close()
+	das := NewDASServer(
+		config.RadiusDASConfig{Enabled: true, Secret: secret, AllowedClients: []string{"127.0.0.1"}, ReplayWindowSeconds: 300, RequireMessageAuthenticator: true},
+		srvInfo, st, killer, radClient,
+	)
+	go das.Serve(dasConn)
+	defer das.Shutdown(context.Background())
+	dasAddr := dasConn.LocalAddr().String()
+
+	// Case 1: DB-backed — kill accepted (1), but ListClients FAILS -> MUST NAK 504, keep active, zero Stop!
+	killer.mu.Lock()
+	killer.listErr = context.DeadlineExceeded
+	killer.mu.Unlock()
+	resp, err := SendDisconnect(ctx, dasAddr, secret, DisconnectRequest{AcctSessionID: "sess-target", Username: "alice", EventTimestamp: time.Now().UTC().Add(-4 * time.Second)}, 3*time.Second)
+	if err != nil || resp.Accepted || resp.ErrorCause != uint32(rfc3576.ErrorCause_Value_SessionContextNotRemovable) {
+		t.Fatalf("expected NAK 504 when ListClients fails after kill, got %+v err=%v", resp, err)
+	}
+	if s, _ := st.GetSessionByAcctID(ctx, "sess-target"); s.Status != store.SessionStatusActive {
+		t.Fatalf("session must stay active when ListClients fails, got %s", s.Status)
+	}
+	acctMu.Lock()
+	if stopCount != 0 {
+		t.Fatalf("expected 0 Accounting-Stop on management read failure, got %d", stopCount)
+	}
+	acctMu.Unlock()
+
+	// Restore alice tunnel for remaining checks
+	killer.mu.Lock()
+	killer.listErr = nil
+	killer.tunnels["20"] = openvpn.ClientInfo{ClientID: "20", Username: "alice", CommonName: "alice", RealAddress: "198.51.100.20:40001", VirtualAddress: "10.8.0.20"}
+	killer.leaveAlive = true
+	killer.mu.Unlock()
+
+	// Case 2: No-DB-row username-only fallback — target STILL listed after kill -> MUST NAK 504!
+	dasNoDBConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dasNoDBConn.Close()
+	dasNoDB := NewDASServer(
+		config.RadiusDASConfig{Enabled: true, Secret: secret, AllowedClients: []string{"127.0.0.1"}, ReplayWindowSeconds: 300, RequireMessageAuthenticator: true},
+		srvInfo, nil, killer, nil,
+	)
+	go dasNoDB.Serve(dasNoDBConn)
+	defer dasNoDB.Shutdown(context.Background())
+
+	respNoDBAlive, err := SendDisconnect(ctx, dasNoDBConn.LocalAddr().String(), secret, DisconnectRequest{Username: "alice"}, 3*time.Second)
+	if err != nil || respNoDBAlive.Accepted || respNoDBAlive.ErrorCause != uint32(rfc3576.ErrorCause_Value_SessionContextNotRemovable) {
+		t.Fatalf("no-DB fallback MUST NAK 504 when target remains listed, got %+v err=%v", respNoDBAlive, err)
+	}
+
+	// Case 3: No-DB-row username-only fallback — ListClients FAILS after kill -> MUST NAK 504!
+	killer.mu.Lock()
+	killer.leaveAlive = false
+	killer.listErr = context.DeadlineExceeded
+	killer.mu.Unlock()
+	respNoDBErr, err := SendDisconnect(ctx, dasNoDBConn.LocalAddr().String(), secret, DisconnectRequest{Username: "alice"}, 3*time.Second)
+	if err != nil || respNoDBErr.Accepted || respNoDBErr.ErrorCause != uint32(rfc3576.ErrorCause_Value_SessionContextNotRemovable) {
+		t.Fatalf("no-DB fallback MUST NAK 504 when ListClients fails, got %+v err=%v", respNoDBErr, err)
+	}
+
+	// Restore alice and test Case 4: kill returns 0 -> NAK 503
+	killer.mu.Lock()
+	killer.listErr = nil
+	killer.forceZero = true
+	killer.tunnels["20"] = openvpn.ClientInfo{ClientID: "20", Username: "alice", CommonName: "alice", RealAddress: "198.51.100.20:40001", VirtualAddress: "10.8.0.20"}
+	killer.mu.Unlock()
+	respZero, err := SendDisconnect(ctx, dasAddr, secret, DisconnectRequest{AcctSessionID: "sess-target", Username: "alice", EventTimestamp: time.Now().UTC().Add(-2 * time.Second)}, 3*time.Second)
+	if err != nil || respZero.Accepted || respZero.ErrorCause != uint32(rfc3576.ErrorCause_Value_SessionContextNotFound) {
+		t.Fatalf("expected NAK 503 when kill returns 0, got %+v err=%v", respZero, err)
+	}
+
+	// Case 5: Confirmed closure -> ACK, StopSession, Accounting-Stop, AND carol stays connected!
+	killer.mu.Lock()
+	killer.forceZero = false
+	killer.mu.Unlock()
+	respOK, err := SendDisconnect(ctx, dasAddr, secret, DisconnectRequest{AcctSessionID: "sess-target", Username: "alice", EventTimestamp: time.Now().UTC().Add(-1 * time.Second)}, 3*time.Second)
+	if err != nil || !respOK.Accepted {
+		t.Fatalf("expected Disconnect-ACK on positively confirmed closure, got %+v err=%v", respOK, err)
+	}
+	das.Shutdown(context.Background())
+	if s, _ := st.GetSessionByAcctID(ctx, "sess-target"); s.Status != store.SessionStatusStopped {
+		t.Fatalf("expected sess-target stopped after confirmed closure, got %s", s.Status)
+	}
+	if s, _ := st.GetSessionByAcctID(ctx, "sess-peer"); s.Status != store.SessionStatusActive {
+		t.Fatalf("peer carol session MUST remain active, got %s", s.Status)
+	}
+	acctMu.Lock()
+	if stopCount != 1 {
+		t.Fatalf("expected exactly 1 Accounting-Stop after confirmed closure, got %d", stopCount)
+	}
+	acctMu.Unlock()
+}

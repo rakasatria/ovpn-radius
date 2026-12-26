@@ -1,0 +1,219 @@
+{{define "admins.tmpl"}}
+<div id="admins-panel">
+  <div class="page-header">
+    <div>
+      <h2>Admin Accounts</h2>
+      <div class="page-sub">Portal console administrators. Separate from VPN user accounts. Disabling or resetting a password immediately invalidates active sessions.</div>
+    </div>
+    <div class="actions">
+      <input id="admins-search-input" type="search" name="q" value="{{.Query}}" class="input-sm" placeholder="Search admin username, role, status..."
+        hx-get="/ui/admins?partial=results" hx-trigger="input,keyup delay:300ms" hx-target="#admins-results" hx-swap="outerHTML">
+      <button type="button" class="btn btn-primary" data-toggle-target="create-admin-card" aria-expanded="{{if .OpenCreate}}true{{else}}false{{end}}">
+        + Add administrator
+      </button>
+    </div>
+  </div>
+
+  {{if .Message}}<div class="alert alert-ok" role="status">{{.Message}}</div>{{end}}
+  {{if .AuditWarning}}<div class="alert alert-warn" role="alert">{{.AuditWarning}}</div>{{end}}
+  {{if .Error}}<div class="alert alert-error" role="alert">{{.Error}}</div>{{end}}
+
+  <div id="create-admin-card" class="card mb" {{if not .OpenCreate}}hidden{{end}}>
+    <div class="card-head">
+      <div>
+        <h3>Create portal administrator</h3>
+        <div class="card-desc">Grants full management portal access only (does not grant OpenVPN tunnel access).</div>
+      </div>
+    </div>
+    <form class="form-grid" hx-post="/ui/admins" hx-include="#admins-search-input" hx-target="#admins-panel" hx-swap="outerHTML">
+      <label>Username
+        <input type="text" name="username" value="{{.DraftUsername}}" required autocomplete="off" placeholder="secops-admin"
+          class="{{if fieldErr .FieldErrors "username"}}input-invalid{{end}}">
+        {{if fieldErr .FieldErrors "username"}}<span class="field-error">{{fieldErr .FieldErrors "username"}}</span>{{end}}
+      </label>
+      <label>Role
+        <input type="hidden" name="role" value="admin">
+        <input type="text" value="Administrator (full portal access)" readonly disabled
+          class="{{if fieldErr .FieldErrors "role"}}input-invalid{{end}}">
+        <span class="field-hint">Single administrator privilege level is enforced.</span>
+        {{if fieldErr .FieldErrors "role"}}<span class="field-error">{{fieldErr .FieldErrors "role"}}</span>{{end}}
+      </label>
+      <label>Password
+        <div class="pw-wrap">
+          <input id="new-admin-pw" type="password" name="password" required minlength="8" autocomplete="new-password" placeholder="At least 8 characters"
+            class="{{if fieldErr .FieldErrors "password"}}input-invalid{{end}}">
+          <button type="button" class="pw-toggle" data-toggle-password="new-admin-pw" aria-pressed="false" aria-label="Show password">Show</button>
+        </div>
+        {{if fieldErr .FieldErrors "password"}}<span class="field-error">{{fieldErr .FieldErrors "password"}}</span>{{end}}
+      </label>
+      <label>Confirm password
+        <div class="pw-wrap">
+          <input id="new-admin-pw-confirm" type="password" name="password_confirm" required minlength="8" autocomplete="new-password" placeholder="Re-enter password"
+            class="{{if fieldErr .FieldErrors "password_confirm"}}input-invalid{{end}}">
+          <button type="button" class="pw-toggle" data-toggle-password="new-admin-pw-confirm" aria-pressed="false" aria-label="Show confirmation password">Show</button>
+        </div>
+        {{if fieldErr .FieldErrors "password_confirm"}}<span class="field-error">{{fieldErr .FieldErrors "password_confirm"}}</span>{{end}}
+      </label>
+      <div class="full actions">
+        <button type="submit" class="btn btn-primary" data-pending-text="Creating…">Create administrator</button>
+      </div>
+    </form>
+  </div>
+
+  {{template "admins_results.tmpl" .}}
+</div>
+{{end}}
+
+{{define "admins_results.tmpl"}}
+<div id="admins-results">
+  <div class="card mb">
+    <div class="card-head">
+      <div>
+        <h3>Portal Administrators</h3>
+        <div class="card-desc">{{.ActiveCount}} active of {{.TotalAdmins}} total · Accounts are disabled rather than deleted to preserve audit history.</div>
+      </div>
+    </div>
+
+    <div class="table-wrap table-cards">
+      <table class="table">
+        <thead>
+          <tr>
+            <th>Administrator</th>
+            <th>Role</th>
+            <th>Status</th>
+            <th>Last Sign-in</th>
+            <th>Password Updated</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Admins}}
+          <tr>
+            <td class="mobile-primary" data-label="Administrator">
+              <div style="display:flex;align-items:center;gap:10px">
+                <span class="avatar" aria-hidden="true">{{initials .Username}}</span>
+                <div>
+                  <strong>{{.Username}}</strong>
+                  {{if eq .Username $.CurrentAdmin}}<span class="badge badge-blue" style="margin-left:6px">Current session</span>{{end}}
+                  <div class="muted" style="font-size:12px">Created {{fmtTime .CreatedAt}}</div>
+                </div>
+              </div>
+            </td>
+            <td data-label="Role"><span class="badge badge-neutral">{{.Role}}</span></td>
+            <td data-label="Status">
+              {{if eq .Status "disabled"}}
+                <span class="badge badge-red"><span class="badge-dot" aria-hidden="true"></span>Disabled</span>
+              {{else}}
+                <span class="badge badge-green"><span class="badge-dot" aria-hidden="true"></span>Active</span>
+              {{end}}
+            </td>
+            <td data-label="Last Sign-in" class="muted">{{fmtTimeOr .LastLoginAt "Never"}}</td>
+            <td data-label="Password Updated" class="muted">{{fmtTimeOr .PasswordChangedAt "Initial"}}</td>
+            <td data-label="Actions" class="actions">
+              <button type="button" class="btn btn-sm btn-outline"
+                data-toggle-target="reset-pw-row-{{.ID}}"
+                aria-expanded="{{if eq $.ResetTargetID .ID}}true{{else}}false{{end}}">
+                {{if eq .Username $.CurrentAdmin}}Change password{{else}}Reset password{{end}}
+              </button>
+
+              {{if eq .Status "disabled"}}
+                <button type="button" class="btn btn-sm btn-success"
+                  hx-post="/ui/admins/{{.ID}}/enable"
+                  hx-vals='{{toJSON "q" $.Query}}'
+                  hx-confirm="Re-enable administrator '{{.Username}}'? Previous sessions stay invalid and '{{.Username}}' must sign in fresh."
+                  hx-target="#admins-panel" hx-swap="outerHTML"
+                  data-pending-text="Enabling…">Re-enable</button>
+              {{else if eq .Username $.CurrentAdmin}}
+                <button type="button" class="btn btn-sm btn-outline" disabled title="You cannot disable your own active administrator account">Cannot disable self</button>
+              {{else if le $.ActiveCount 1}}
+                <button type="button" class="btn btn-sm btn-outline" disabled title="At least one active administrator is required">Last active admin</button>
+              {{else}}
+                <button type="button" class="btn btn-sm btn-danger"
+                  hx-post="/ui/admins/{{.ID}}/disable"
+                  hx-vals='{{toJSON "q" $.Query}}'
+                  hx-confirm="Disable administrator '{{.Username}}'? All active portal sessions for '{{.Username}}' will be invalidated immediately."
+                  hx-target="#admins-panel" hx-swap="outerHTML"
+                  data-pending-text="Disabling…">Disable</button>
+              {{end}}
+            </td>
+          </tr>
+          <tr id="reset-pw-row-{{.ID}}" {{if ne $.ResetTargetID .ID}}hidden{{end}}>
+            <td colspan="6" style="white-space:normal">
+              <div class="inline-reset-box">
+                <div class="mb-sm">
+                  <strong>{{if eq .Username $.CurrentAdmin}}Change password for '{{.Username}}'{{else}}Reset password for '{{.Username}}'{{end}}</strong>
+                  <div class="field-hint">
+                    {{if eq .Username $.CurrentAdmin}}Your current browser stays signed in; other sessions for '{{.Username}}' will be invalidated.{{else}}All existing portal sessions for '{{.Username}}' will be invalidated immediately.{{end}}
+                  </div>
+                </div>
+                <form class="form-grid" hx-post="/ui/admins/{{.ID}}/password" hx-target="#admins-panel" hx-swap="outerHTML"
+                  hx-confirm="Update password for '{{.Username}}' and invalidate existing sessions?">
+                  <input type="hidden" name="q" value="{{$.Query}}">
+                  <label>New password
+                    <div class="pw-wrap">
+                      <input id="reset-pw-{{.ID}}" type="password" name="password" required minlength="8" autocomplete="new-password" placeholder="At least 8 characters"
+                        class="{{if and (eq $.ResetTargetID .ID) (fieldErr $.FieldErrors "reset_password")}}input-invalid{{end}}">
+                      <button type="button" class="pw-toggle" data-toggle-password="reset-pw-{{.ID}}" aria-pressed="false" aria-label="Show new password">Show</button>
+                    </div>
+                    {{if and (eq $.ResetTargetID .ID) (fieldErr $.FieldErrors "reset_password")}}<span class="field-error">{{fieldErr $.FieldErrors "reset_password"}}</span>{{end}}
+                  </label>
+                  <label>Confirm new password
+                    <div class="pw-wrap">
+                      <input id="reset-pw-confirm-{{.ID}}" type="password" name="password_confirm" required minlength="8" autocomplete="new-password" placeholder="Re-enter new password"
+                        class="{{if and (eq $.ResetTargetID .ID) (fieldErr $.FieldErrors "reset_password_confirm")}}input-invalid{{end}}">
+                      <button type="button" class="pw-toggle" data-toggle-password="reset-pw-confirm-{{.ID}}" aria-pressed="false" aria-label="Show confirmation password">Show</button>
+                    </div>
+                    {{if and (eq $.ResetTargetID .ID) (fieldErr $.FieldErrors "reset_password_confirm")}}<span class="field-error">{{fieldErr $.FieldErrors "reset_password_confirm"}}</span>{{end}}
+                  </label>
+                  <div class="full actions">
+                    <button type="submit" class="btn btn-primary btn-sm" data-pending-text="Updating…">Save new password</button>
+                    <button type="button" class="btn btn-outline btn-sm" data-toggle-target="reset-pw-row-{{.ID}}">Cancel</button>
+                  </div>
+                </form>
+              </div>
+            </td>
+          </tr>
+          {{else}}
+          <tr><td colspan="6" class="muted">No administrator accounts match "{{.Query}}".</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <h3>Administrator Audit Activity</h3>
+        <div class="card-desc">Records actor, target, timestamp, action, and outcome. Passwords and secrets are never logged.</div>
+      </div>
+    </div>
+    {{if .AuditLoadError}}<div class="alert alert-error" role="alert">{{.AuditLoadError}}</div>{{end}}
+    <div class="table-wrap table-cards">
+      <table class="table">
+        <thead>
+          <tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Result</th><th>Details</th></tr>
+        </thead>
+        <tbody>
+          {{range .AuditLogs}}
+          <tr>
+            <td data-label="Time" class="muted">{{fmtTime .CreatedAt}}</td>
+            <td data-label="Actor"><strong>{{if .ActorUsername}}{{.ActorUsername}}{{else}}-{{end}}</strong></td>
+            <td data-label="Action" class="mono">{{.Action}}</td>
+            <td data-label="Target">{{if .TargetUsername}}{{.TargetUsername}}{{else}}-{{end}}</td>
+            <td data-label="Result">
+              {{if eq .Result "success"}}<span class="badge badge-green">Success</span>
+              {{else if eq .Result "denied"}}<span class="badge badge-amber">Denied</span>
+              {{else}}<span class="badge badge-red">{{.Result}}</span>{{end}}
+            </td>
+            <td data-label="Details" class="muted wrap-cell">{{if .Reason}}{{.Reason}}{{else}}-{{end}}</td>
+          </tr>
+          {{else}}
+          <tr><td colspan="6" class="muted">No administrator audit events recorded yet.</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{{end}}

@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +32,10 @@ import (
 // to a detached background auth-worker so the OpenVPN main loop is not blocked (exit code 2).
 var ErrDeferred = errors.New("authentication deferred to background worker")
 
+// ErrAuthControlGone is returned when OpenVPN has already removed or replaced auth_control_file
+// (handshake failed, timed out, or cancelled) before the deferred worker could deliver its verdict.
+var ErrAuthControlGone = errors.New("openvpn auth_control_file removed before verdict delivery (handshake cancelled)")
+
 // ExitCodeDeferred is the OpenVPN 2.x script exit code signaling deferred authentication via auth_control_file.
 const ExitCodeDeferred = 2
 
@@ -47,14 +52,15 @@ type LDAPAuthenticator interface {
 
 // AuthDecision represents the outcome of evaluating a VPN authentication request.
 type AuthDecision struct {
-	Accepted      bool
-	Challenged    bool
-	ChallengeLine string // OpenVPN 2.x CRV1 dynamic challenge line for auth_failed_reason_file
-	AuthSource    string
-	ClassHex      string
-	FramedIP      string
+	Accepted       bool
+	Challenged     bool
+	StateID        string // single-use challenge ID (used to purge undelivered CRV1 challenges)
+	ChallengeLine  string // OpenVPN 2.x CRV1 dynamic challenge line for auth_failed_reason_file
+	AuthSource     string
+	ClassHex       string
+	FramedIP       string
 	SessionTimeout int
-	Reason        string
+	Reason         string
 }
 
 // Plugin implements OpenVPN 2.x Community Edition hooks:
@@ -181,53 +187,207 @@ func ClientIDFromEnv() (clientID, callingStationIP string) {
 	return ip, ip
 }
 
-// WriteDeferredPending writes OpenVPN 2.x auth_pending_file before returning exit code 2.
-// For phone_wait mode, we write ONLY the bounded timeout without any text/OTP prompt so OpenVPN 2.x
-// extends its handshake timer while the user simply taps Approve/Deny on their enrolled phone.
-func WriteDeferredPending(pendingFile string, timeoutSeconds int) error {
-	if strings.TrimSpace(pendingFile) == "" {
-		return nil
+func writeFileAtomic0600(path string, data []byte) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return errors.New("empty output file path")
 	}
-	if timeoutSeconds <= 0 {
-		timeoutSeconds = 65
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".ovpn-auth-*")
+	if err != nil {
+		return err
 	}
-	// OpenVPN 2.x auth_pending_file format:
-	// Line 1: timeout in seconds
-	// Line 2: pending auth method (empty for silent push approval wait; no prompt!)
-	// Line 3: extra message (empty)
-	payload := fmt.Sprintf("%d\n\n\n", timeoutSeconds)
-	return os.WriteFile(pendingFile, []byte(payload), 0600)
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := os.Chmod(tmpPath, 0600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
-// WriteDeferredResult atomically delivers the final OpenVPN 2.x deferred auth verdict.
-// Writes auth_failed_reason_file FIRST (if failed/challenged) before writing "1" or "0" to auth_control_file
-// to prevent OpenVPN from reading auth_control_file before the reason/CRV1 challenge is on disk.
-func WriteDeferredResult(controlFile, failedReasonFile string, dec AuthDecision) error {
-	if !dec.Accepted && strings.TrimSpace(failedReasonFile) != "" {
-		msg := dec.Reason
-		if dec.Challenged && dec.ChallengeLine != "" {
-			msg = dec.ChallengeLine
-		}
-		if msg == "" {
-			msg = "Authentication denied"
-		}
-		_ = os.WriteFile(failedReasonFile, []byte(msg+"\n"), 0600)
+// SupportsAuthPendingMethod reports whether method matches an exact comma-separated token in IV_SSO,
+// matching OpenVPN 2.7.10 ssl_verify.c check_auth_pending_method semantics.
+func SupportsAuthPendingMethod(ivSSOOrPeerInfo, method string) bool {
+	method = strings.TrimSpace(method)
+	if method == "" || strings.ContainsAny(method, " \t\r\n,") {
+		return false
 	}
-	if strings.TrimSpace(controlFile) == "" {
-		return nil
+	ssoVal := strings.TrimSpace(ivSSOOrPeerInfo)
+	if strings.Contains(ssoVal, "=") || strings.Contains(ssoVal, "\n") {
+		ssoVal = ""
+		for _, line := range strings.Split(ivSSOOrPeerInfo, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "IV_SSO=") {
+				ssoVal = strings.TrimPrefix(line, "IV_SSO=")
+				break
+			}
+		}
 	}
+	if ssoVal == "" {
+		return false
+	}
+	for _, token := range strings.Split(ssoVal, ",") {
+		if strings.TrimSpace(token) == method {
+			return true
+		}
+	}
+	return false
+}
+
+// WriteAuthPendingSSO writes an OpenVPN 2.7.10 auth_pending_file ONLY when a non-empty SSO method
+// is explicitly advertised by the client's IV_SSO. Silent deferred phone approval and CRV1 code mode
+// leave auth_pending_file empty (0 bytes) so OpenVPN uses standard deferred auth with hand-window 70.
+func WriteAuthPendingSSO(pendingFile string, timeoutSeconds int, method, extra, ivSSOOrPeerInfo string) error {
+	pendingFile = strings.TrimSpace(pendingFile)
+	if pendingFile == "" {
+		return errors.New("auth_pending_file path is required")
+	}
+	if timeoutSeconds <= 0 {
+		return errors.New("auth_pending_file timeout must be positive")
+	}
+	method = strings.TrimSpace(method)
+	extra = strings.TrimSpace(extra)
+	if method == "" || strings.ContainsAny(method, "\r\n,") {
+		return errors.New("auth_pending_file requires a valid non-empty single-line method")
+	}
+	if extra == "" || strings.ContainsAny(extra, "\r\n") {
+		return errors.New("auth_pending_file requires a valid non-empty single-line extra field")
+	}
+	if !SupportsAuthPendingMethod(ivSSOOrPeerInfo, method) {
+		return fmt.Errorf("client IV_SSO does not advertise auth-pending method %q", method)
+	}
+	payload := fmt.Sprintf("%d\n%s\n%s\n", timeoutSeconds, method, extra)
+	return writeFileAtomic0600(pendingFile, []byte(payload))
+}
+
+// writeExistingDeferredFile writes to an OpenVPN pre-created control/reason file WITHOUT os.O_CREATE.
+// OpenVPN 2.6.14 / 2.7.10 pre-creates auth_control_file and auth_failed_reason_file before invoking the hook
+// and unlinks them on handshake failure/timeout/cancellation. Never recreating them prevents orphaned files
+// and rejects late worker verdicts after client cancellation.
+func writeExistingDeferredFile(path string, expected os.FileInfo, data []byte) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return errors.New("empty deferred output file path")
+	}
+	cur, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %s", ErrAuthControlGone, path)
+		}
+		return err
+	}
+	if !cur.Mode().IsRegular() {
+		return fmt.Errorf("deferred file %s is not a regular file", path)
+	}
+	if expected != nil && !os.SameFile(expected, cur) {
+		return fmt.Errorf("%w: %s inode changed", ErrAuthControlGone, path)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %s", ErrAuthControlGone, path)
+		}
+		return err
+	}
+	fInfo, err := f.Stat()
+	if err != nil || !fInfo.Mode().IsRegular() || (expected != nil && !os.SameFile(expected, fInfo)) {
+		_ = f.Close()
+		return fmt.Errorf("%w: %s inode changed during open", ErrAuthControlGone, path)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// WriteDeferredResultChecked atomically delivers the final OpenVPN 2.x deferred auth verdict to existing
+// OpenVPN-owned files without ever recreating removed files (preventing late orphan outputs).
+func WriteDeferredResultChecked(controlFile, failedReasonFile string, expectedCtrl, expectedReason os.FileInfo, dec AuthDecision) error {
+	controlFile = strings.TrimSpace(controlFile)
+	failedReasonFile = strings.TrimSpace(failedReasonFile)
+	if controlFile == "" {
+		return errors.New("auth_control_file path is required")
+	}
+
+	var firstErr error
+	if !dec.Accepted {
+		if dec.Challenged && failedReasonFile == "" {
+			firstErr = errors.New("auth_failed_reason_file is required to deliver Access-Challenge CRV1 prompt")
+		} else if failedReasonFile != "" {
+			msg := dec.Reason
+			if dec.Challenged && dec.ChallengeLine != "" {
+				msg = dec.ChallengeLine
+			}
+			if msg == "" {
+				msg = "Authentication denied"
+			}
+			if err := writeExistingDeferredFile(failedReasonFile, expectedReason, []byte(msg+"\n")); err != nil {
+				firstErr = fmt.Errorf("write auth_failed_reason_file: %w", err)
+			}
+		}
+	}
+
 	val := "0\n"
-	if dec.Accepted {
+	if dec.Accepted && firstErr == nil {
 		val = "1\n"
 	}
-	return os.WriteFile(controlFile, []byte(val), 0600)
+	ctrlErr := writeExistingDeferredFile(controlFile, expectedCtrl, []byte(val))
+	if ctrlErr != nil {
+		ctrlErr = fmt.Errorf("write auth_control_file: %w", ctrlErr)
+	}
+	return errors.Join(firstErr, ctrlErr)
+}
+
+// WriteDeferredResult delivers the final OpenVPN 2.x deferred auth verdict to pre-created OpenVPN files.
+func WriteDeferredResult(controlFile, failedReasonFile string, dec AuthDecision) error {
+	return WriteDeferredResultChecked(controlFile, failedReasonFile, nil, nil, dec)
 }
 
 // StartDeferredAuthWorker spawns a detached child process of the SAME Go binary (`ovpn-radius auth-worker`)
 // so `ovpn-radius auth` can exit immediately with code 2 without blocking other OpenVPN users.
 // Copies credentials into a private 0600 temp file (deleted immediately by the worker) — never passes secrets in argv.
+// Leaves OpenVPN's pre-created empty auth_pending_file untouched (0 bytes) for OpenVPN 2.6.14 / 2.7.10 compatibility:
+// silent phone_wait approval uses standard deferred auth with hand-window 70, and code mode uses CRV1 via auth_failed_reason_file.
 func (p *Plugin) StartDeferredAuthWorker(credFilePath, envFileFlag string) error {
-	cfg, _, _, _ := p.snapshot()
+	controlFile := strings.TrimSpace(os.Getenv("auth_control_file"))
+	if controlFile == "" {
+		return errors.New("auth_control_file is required for deferred authentication")
+	}
+	ctrlInfo, err := os.Lstat(controlFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %s", ErrAuthControlGone, controlFile)
+		}
+		return fmt.Errorf("stat auth_control_file: %w", err)
+	}
+	if !ctrlInfo.Mode().IsRegular() {
+		return fmt.Errorf("auth_control_file %s is not a regular file", controlFile)
+	}
 	username, password, err := ParseCredentials(credFilePath)
 	if err != nil {
 		return err
@@ -251,11 +411,6 @@ func (p *Plugin) StartDeferredAuthWorker(credFilePath, envFileFlag string) error
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmpPath)
 		return err
-	}
-
-	// Notify OpenVPN 2.x of the bounded pending wait window (aligned for 60s phone_wait decision)
-	if pendingFile := strings.TrimSpace(os.Getenv("auth_pending_file")); pendingFile != "" {
-		_ = WriteDeferredPending(pendingFile, cfg.Radius.AuthTimeoutSeconds)
 	}
 
 	exe, err := os.Executable()
@@ -288,8 +443,54 @@ func (p *Plugin) StartDeferredAuthWorker(credFilePath, envFileFlag string) error
 	return ErrDeferred
 }
 
-// RunDeferredAuthWorker runs inside the detached child process: reads and deletes the private cred file,
-// waits for the bounded RADIUS/policy decision, and writes auth_failed_reason_file + auth_control_file.
+func (p *Plugin) insertAuthLog(ctx context.Context, cfg *config.Config, username, callingIP, source, reply, reason string) {
+	if p.store == nil {
+		return
+	}
+	_ = p.store.InsertAuthLog(ctx, &store.AuthLog{
+		Username:         username,
+		AuthSource:       source,
+		NASIP:            cfg.ServerInfo.IpAddress,
+		CallingStationID: callingIP,
+		Reply:            reply,
+		Reason:           reason,
+	})
+}
+
+func (p *Plugin) commitAcceptedAuth(ctx context.Context, cfg *config.Config, username, clientID, callingIP string, dec AuthDecision) error {
+	p.insertAuthLog(ctx, cfg, username, callingIP, dec.AuthSource, "Access-Accept", dec.Reason)
+	log.Infof("auth: user %q authorized via %s (client_id=%s, framed_ip=%s, session_timeout=%ds)",
+		username, dec.AuthSource, clientID, dec.FramedIP, dec.SessionTimeout)
+
+	// Persist a pre-connect "connecting" session whenever clientID is present (including LDAP-only / AuthenticationOnly
+	// modes so client-connect preserves AuthSource, FramedIP, and SessionTimeout). External RADIUS Accounting packets
+	// remain gated on cfg.Radius.Enabled && !cfg.Radius.AuthenticationOnly. Isolated hook tests without untrusted_ip
+	// leave zero uncorrelatable orphan rows in PostgreSQL.
+	if p.store != nil && strings.TrimSpace(clientID) != "" {
+		sessionID := uuid.NewString()
+		_, err := p.store.UpsertAuthSession(ctx, &store.Session{
+			AcctSessionID:    sessionID,
+			ClientID:         clientID,
+			Username:         username,
+			AuthSource:       dec.AuthSource,
+			NASIP:            cfg.ServerInfo.IpAddress,
+			NASIdentifier:    cfg.ServerInfo.Identifier,
+			FramedIP:         dec.FramedIP,
+			CallingStationID: callingIP,
+			ClassHex:         dec.ClassHex,
+			SessionTimeout:   dec.SessionTimeout,
+			Status:           store.SessionStatusConnecting,
+		})
+		if err != nil {
+			return fmt.Errorf("persist connecting session state: %w", err)
+		}
+	}
+	return nil
+}
+
+// RunDeferredAuthWorker runs inside the detached child process: reads and IMMEDIATELY deletes the private cred file,
+// watches auth_control_file for handshake cancellation, delivers the verdict ONLY to existing OpenVPN-owned files,
+// and commits Access-Accept / connecting session state ONLY after successful delivery.
 func (p *Plugin) RunDeferredAuthWorker(ctx context.Context, privateCredFile string) error {
 	defer func() {
 		if privateCredFile != "" {
@@ -297,32 +498,138 @@ func (p *Plugin) RunDeferredAuthWorker(ctx context.Context, privateCredFile stri
 		}
 	}()
 
+	cfg, _, _, _ := p.snapshot()
 	controlFile := strings.TrimSpace(os.Getenv("auth_control_file"))
 	failedReasonFile := strings.TrimSpace(os.Getenv("auth_failed_reason_file"))
+	clientID, callingIP := ClientIDFromEnv()
 
-	dec := p.EvaluateAuth(ctx, privateCredFile)
-	if err := WriteDeferredResult(controlFile, failedReasonFile, dec); err != nil {
-		return err
+	username, password, credErr := ParseCredentials(privateCredFile)
+	if privateCredFile != "" {
+		_ = os.Remove(privateCredFile)
+	}
+	if credErr != nil {
+		if controlFile != "" {
+			_ = WriteDeferredResult(controlFile, failedReasonFile, AuthDecision{Accepted: false, Reason: "Invalid or missing credentials"})
+		}
+		return credErr
+	}
+
+	if controlFile == "" {
+		return errors.New("auth_control_file path is required")
+	}
+	initialCtrlInfo, err := os.Lstat(controlFile)
+	if err != nil || !initialCtrlInfo.Mode().IsRegular() {
+		p.insertAuthLog(ctx, cfg, username, callingIP, "policy", "Access-Reject", "Client handshake cancelled before deferred authentication started")
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("stat auth_control_file: %w", err)
+		}
+		return fmt.Errorf("%w: %s", ErrAuthControlGone, controlFile)
+	}
+	var initialReasonInfo os.FileInfo
+	if failedReasonFile != "" {
+		if ri, rerr := os.Lstat(failedReasonFile); rerr == nil && ri.Mode().IsRegular() {
+			initialReasonInfo = ri
+		}
+	}
+
+	// Cancel in-flight RADIUS wait promptly if OpenVPN unlinks/replaces auth_control_file.
+	workerCtx, cancel := context.WithCancel(ctx)
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopWatch:
+				return
+			case <-ticker.C:
+				cur, lerr := os.Lstat(controlFile)
+				if lerr != nil || !os.SameFile(initialCtrlInfo, cur) {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	dec := p.evaluateParsedCredentials(workerCtx, cfg, username, password, clientID, callingIP)
+	close(stopWatch)
+	<-watchDone
+	cancel()
+
+	werr := WriteDeferredResultChecked(controlFile, failedReasonFile, initialCtrlInfo, initialReasonInfo, dec)
+	if werr != nil {
+		if dec.Challenged {
+			if dec.StateID != "" && p.store != nil {
+				_, _ = p.store.ConsumeAuthChallenge(context.Background(), dec.StateID, username)
+			}
+			p.insertAuthLog(context.Background(), cfg, username, callingIP, "radius", "Access-Reject", "Challenge discarded: client disconnected before CRV1 delivery")
+			log.Warnf("auth-worker: discarded undelivered CRV1 challenge for %q: %v", username, werr)
+		} else if dec.Accepted {
+			p.insertAuthLog(context.Background(), cfg, username, callingIP, dec.AuthSource, "Access-Reject", "Late approval discarded: client handshake cancelled before completion")
+			log.Warnf("auth-worker: discarded late approval for %q (handshake cancelled): %v", username, werr)
+		}
+		return werr
+	}
+
+	if dec.Challenged {
+		p.insertAuthLog(context.Background(), cfg, username, callingIP, "radius", "Access-Challenge", "Issued CRV1 challenge awaiting verification code")
+		return errors.New(dec.Reason)
 	}
 	if !dec.Accepted {
 		return errors.New(dec.Reason)
+	}
+
+	if err := p.commitAcceptedAuth(context.Background(), cfg, username, clientID, callingIP, dec); err != nil {
+		_ = writeExistingDeferredFile(controlFile, initialCtrlInfo, []byte("0\n"))
+		return err
 	}
 	return nil
 }
 
 // HandleAuth executes synchronous OpenVPN `auth-user-pass-verify` (used when auth_control_file is absent or in unit tests).
-// When auth_control_file IS set and caller uses `HandleAuthOrDefer`, it automatically defers without blocking other users.
+// When auth_control_file IS set, delivers the verdict FIRST before committing session state.
 func (p *Plugin) HandleAuth(ctx context.Context, credFilePath string) error {
-	dec := p.EvaluateAuth(ctx, credFilePath)
-	if controlFile := strings.TrimSpace(os.Getenv("auth_control_file")); controlFile != "" {
-		_ = WriteDeferredResult(controlFile, strings.TrimSpace(os.Getenv("auth_failed_reason_file")), dec)
-	} else if !dec.Accepted && dec.Challenged && dec.ChallengeLine != "" {
-		if frf := strings.TrimSpace(os.Getenv("auth_failed_reason_file")); frf != "" {
-			_ = os.WriteFile(frf, []byte(dec.ChallengeLine+"\n"), 0600)
+	cfg, _, _, _ := p.snapshot()
+	username, password, err := ParseCredentials(credFilePath)
+	if err != nil {
+		return err
+	}
+	clientID, callingIP := ClientIDFromEnv()
+	controlFile := strings.TrimSpace(os.Getenv("auth_control_file"))
+	failedReasonFile := strings.TrimSpace(os.Getenv("auth_failed_reason_file"))
+
+	dec := p.evaluateParsedCredentials(ctx, cfg, username, password, clientID, callingIP)
+	if controlFile != "" {
+		if werr := WriteDeferredResult(controlFile, failedReasonFile, dec); werr != nil {
+			if dec.Challenged && dec.StateID != "" && p.store != nil {
+				_, _ = p.store.ConsumeAuthChallenge(ctx, dec.StateID, username)
+			}
+			if dec.Accepted {
+				p.insertAuthLog(ctx, cfg, username, callingIP, dec.AuthSource, "Access-Reject", "Late approval discarded: control file write failed")
+			}
+			return werr
 		}
+	} else if !dec.Accepted && dec.Challenged && dec.ChallengeLine != "" && failedReasonFile != "" {
+		if werr := writeExistingDeferredFile(failedReasonFile, nil, []byte(dec.ChallengeLine+"\n")); werr != nil {
+			if dec.StateID != "" && p.store != nil {
+				_, _ = p.store.ConsumeAuthChallenge(ctx, dec.StateID, username)
+			}
+			return errors.Join(errors.New(dec.Reason), fmt.Errorf("write auth_failed_reason_file: %w", werr))
+		}
+	}
+
+	if dec.Challenged {
+		p.insertAuthLog(ctx, cfg, username, callingIP, "radius", "Access-Challenge", "Issued CRV1 challenge awaiting verification code")
+		return errors.New(dec.Reason)
 	}
 	if !dec.Accepted {
 		return errors.New(dec.Reason)
+	}
+	if err := p.commitAcceptedAuth(ctx, cfg, username, clientID, callingIP, dec); err != nil {
+		return err
 	}
 	return nil
 }
@@ -330,26 +637,29 @@ func (p *Plugin) HandleAuth(ctx context.Context, credFilePath string) error {
 // EvaluateAuth evaluates a VPN authentication request under configured policy (radius_only or chain)
 // and MFA mode (phone_wait or code with CRV1 + exact opaque State).
 func (p *Plugin) EvaluateAuth(ctx context.Context, credFilePath string) AuthDecision {
-	cfg, radClient, ldapOverride, _ := p.snapshot()
-
+	cfg, _, _, _ := p.snapshot()
 	username, password, err := ParseCredentials(credFilePath)
 	if err != nil {
 		return AuthDecision{Accepted: false, Reason: "Invalid or missing credentials"}
 	}
 	clientID, callingIP := ClientIDFromEnv()
-
-	logAuth := func(source, reply, reason string) {
-		if p.store == nil {
-			return
+	dec := p.evaluateParsedCredentials(ctx, cfg, username, password, clientID, callingIP)
+	if dec.Challenged {
+		p.insertAuthLog(ctx, cfg, username, callingIP, "radius", "Access-Challenge", "Issued CRV1 challenge awaiting verification code")
+		return dec
+	}
+	if dec.Accepted {
+		if err := p.commitAcceptedAuth(ctx, cfg, username, clientID, callingIP, dec); err != nil {
+			return AuthDecision{Accepted: false, Reason: "Failed to persist session state"}
 		}
-		_ = p.store.InsertAuthLog(ctx, &store.AuthLog{
-			Username:         username,
-			AuthSource:       source,
-			NASIP:            cfg.ServerInfo.IpAddress,
-			CallingStationID: callingIP,
-			Reply:            reply,
-			Reason:           reason,
-		})
+	}
+	return dec
+}
+
+func (p *Plugin) evaluateParsedCredentials(ctx context.Context, cfg *config.Config, username, password, clientID, callingIP string) AuthDecision {
+	_, radClient, ldapOverride, _ := p.snapshot()
+	logAuth := func(source, reply, reason string) {
+		p.insertAuthLog(ctx, cfg, username, callingIP, source, reply, reason)
 	}
 
 	// 1. Check PostgreSQL Portal user VPN access policy (Enable / Disable / Archive / Expiry / MaxSessions)
@@ -496,10 +806,10 @@ func (p *Plugin) EvaluateAuth(ctx context.Context, credFilePath string) AuthDeci
 					return AuthDecision{Accepted: false, Reason: "Failed to store challenge state"}
 				}
 				crvLine := FormatCRV1Challenge(stateID, username, prompt, resp.EchoPrompt)
-				logAuth("radius", "Access-Challenge", "Issued CRV1 challenge awaiting verification code")
 				return AuthDecision{
 					Accepted:      false,
 					Challenged:    true,
+					StateID:       stateID,
 					ChallengeLine: crvLine,
 					AuthSource:    "radius",
 					Reason:        "Verification code required",
@@ -593,31 +903,8 @@ func (p *Plugin) EvaluateAuth(ctx context.Context, credFilePath string) AuthDeci
 		return AuthDecision{Accepted: false, Reason: reason}
 	}
 
-	logAuth(dec.AuthSource, "Access-Accept", dec.Reason)
-	log.Infof("auth: user %q authenticated via %s (client_id=%s, framed_ip=%s, session_timeout=%ds)",
-		username, dec.AuthSource, clientID, dec.FramedIP, dec.SessionTimeout)
-
-	// 3. Upsert session record (preserves Acct-Session-Id on TLS renegotiation)
-	if p.store != nil && !cfg.Radius.AuthenticationOnly {
-		sessionID := uuid.NewString()
-		_, err := p.store.UpsertAuthSession(ctx, &store.Session{
-			AcctSessionID:    sessionID,
-			ClientID:         clientID,
-			Username:         username,
-			AuthSource:       dec.AuthSource,
-			NASIP:            cfg.ServerInfo.IpAddress,
-			NASIdentifier:    cfg.ServerInfo.Identifier,
-			FramedIP:         dec.FramedIP,
-			CallingStationID: callingIP,
-			ClassHex:         dec.ClassHex,
-			SessionTimeout:   dec.SessionTimeout,
-			Status:           store.SessionStatusAuthenticating,
-		})
-		if err != nil {
-			return AuthDecision{Accepted: false, Reason: "Failed to persist session state"}
-		}
-	}
-
+	// Session creation & Access-Accept logging are committed by commitAcceptedAuth()
+	// ONLY after deferred delivery (when auth_control_file is active) succeeds!
 	return dec
 }
 
@@ -631,9 +918,26 @@ func (p *Plugin) HandleConnect(ctx context.Context, clientConfigFilePath string)
 	username := firstNonEmpty(os.Getenv("username"), os.Getenv("common_name"))
 
 	var sess *store.Session
-	if p.store != nil && clientID != "" {
-		if existing, err := p.store.GetActiveSessionByClientID(ctx, clientID); err == nil && existing != nil {
-			sess = existing
+	if p.store != nil {
+		_, _ = p.store.CleanupAbandonedSessions(ctx, store.DefaultConnectingSessionTTL)
+		if clientID != "" {
+			if existing, err := p.store.GetActiveSessionByClientID(ctx, clientID); err == nil && existing != nil {
+				if existing.Username == "" || username == "" || strings.EqualFold(existing.Username, username) {
+					sess = existing
+				}
+			}
+			// If another user holds an active row on the same clientID (e.g. reused NAT ip:port),
+			// still correlate our own unexpired pre-connect row by clientID + username!
+			if sess == nil && username != "" {
+				if connRows, cerr := p.store.ListSessions(ctx, store.SessionFilter{ClientID: clientID, Status: store.SessionStatusConnecting, Limit: 20}); cerr == nil {
+					for i := range connRows {
+						if strings.EqualFold(connRows[i].Username, username) && time.Since(connRows[i].LastUpdateTime) <= store.DefaultConnectingSessionTTL {
+							sess = &connRows[i]
+							break
+						}
+					}
+				}
+			}
 		}
 	}
 
@@ -747,6 +1051,12 @@ func (p *Plugin) HandleDisconnect(ctx context.Context) error {
 	var sess *store.Session
 	if p.store != nil && clientID != "" {
 		if s, err := p.store.GetActiveSessionByClientID(ctx, clientID); err == nil && s != nil {
+			if store.IsPreConnectStatus(s.Status) {
+				// Handshake aborted before client-connect completed: remove pre-connect row with zero Accounting-Stop.
+				_ = p.store.DeleteSessionByAcctID(ctx, s.AcctSessionID)
+				log.Infof("disconnect: removed abandoned pre-connect session %s for user %q (no Accounting-Start sent)", s.AcctSessionID, s.Username)
+				return nil
+			}
 			sess = s
 		} else {
 			// Check if session was already stopped by RFC 5176 DAS or Session-Timeout enforcer (avoid duplicate Stop!)
@@ -808,6 +1118,9 @@ func (p *Plugin) HandleDisconnect(ctx context.Context) error {
 // RFC 2866 Accounting Interim-Update packets for remaining live tunnels.
 func (p *Plugin) SyncInterimSessions(ctx context.Context) error {
 	cfg, radClient, _, mgmt := p.snapshot()
+	if p.store != nil {
+		_, _ = p.store.CleanupAbandonedSessions(ctx, store.DefaultConnectingSessionTTL)
+	}
 	if mgmt == nil || p.store == nil {
 		return nil
 	}
@@ -852,6 +1165,20 @@ func (p *Plugin) SyncInterimSessions(ctx context.Context) error {
 			if kerr != nil || killed == 0 {
 				log.Warnf("session-timeout: failed to disconnect expired tunnel %s (%s): killed=%d err=%v",
 					sess.AcctSessionID, sess.Username, killed, kerr)
+				_ = p.store.UpdateSessionInterim(ctx, sess.AcctSessionID, cl.VirtualAddress, duration, cl.BytesReceived, cl.BytesSent)
+				continue
+			}
+			// Require positive evidence of closure before marking session stopped or sending Accounting-Stop!
+			verifyErr := openvpn.ConfirmClientClosed(ctx, mgmt, openvpn.ClientTarget{
+				ClientID:       cl.ClientID,
+				RealAddress:    cl.RealAddress,
+				VirtualAddress: cl.VirtualAddress,
+				Username:       sess.Username,
+			}, 3, 35*time.Millisecond)
+			if verifyErr != nil {
+				log.Warnf("session-timeout: closure unconfirmed for expired tunnel %s (%s): %v",
+					sess.AcctSessionID, sess.Username, verifyErr)
+				_ = p.store.UpdateSessionInterim(ctx, sess.AcctSessionID, cl.VirtualAddress, duration, cl.BytesReceived, cl.BytesSent)
 				continue
 			}
 			_ = p.store.StopSession(ctx, sess.AcctSessionID, duration, cl.BytesReceived, cl.BytesSent, "Session-Timeout")

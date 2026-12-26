@@ -8,7 +8,7 @@
   <script src="/static/htmx.min.js" defer></script>
 </head>
 <body>
-  <div class="center-wrap">
+  <div class="center-wrap center-wrap-setup">
     <div class="setup-standalone">
       <div class="brand-lg">
         <span class="brand-mark brand-mark-lg" aria-hidden="true">
@@ -16,7 +16,7 @@
         </span>
         <div>
           <h1>ovpn-radius Initial Setup</h1>
-          <p>Only <span class="mono-pill">DATABASE_URL</span> &amp; <span class="mono-pill">MASTER_KEY</span> live in environment — everything below is encrypted in PostgreSQL.</p>
+          <p>Create the portal administrator, then review RADIUS, OpenVPN 2.x, and PQC PKI.</p>
         </div>
       </div>
       {{template "setup.tmpl" .}}
@@ -27,54 +27,340 @@
 
 {{define "setup.tmpl"}}
 <div id="setup-panel">
+{{if not .FirstRun}}
   <div class="page-header">
     <div>
-      <h2>{{if .FirstRun}}Initial Setup Wizard{{else}}System Setup (PostgreSQL Config){{end}}</h2>
-      <div class="page-sub">All configuration persists in PostgreSQL <span class="mono">app_settings</span>; secrets use HKDF context-bound AES-256-GCM.</div>
+      <h2>System Setup</h2>
+      <div class="page-sub">Update RADIUS, RFC 5176 DAS, OpenVPN 2.x, and PKI settings. Saving here never modifies administrator accounts.</div>
     </div>
-    <div class="badges-row" style="margin:0">
-      <span class="badge badge-green"><span class="badge-dot"></span>ENV 1/2: DATABASE_URL</span>
-      <span class="badge badge-purple"><span class="badge-dot"></span>ENV 2/2: MASTER_KEY (AES-256-GCM)</span>
+    <div class="actions">
+      <a class="btn btn-outline" href="/ui/admins" hx-get="/ui/admins" hx-target="#page-content" hx-push-url="true">Manage Admin Accounts</a>
+    </div>
+  </div>
+  {{end}}
+
+  <!-- Actual Prerequisite Readiness (no static ENV badges) -->
+  <div class="readiness-grid" aria-label="Prerequisite readiness">
+    {{range .Readiness}}
+    <div class="readiness-item">
+      <div class="readiness-top">
+        <span>{{.Name}}</span>
+        <span class="badge {{if eq .Tone "green"}}badge-green{{else if eq .Tone "amber"}}badge-amber{{else if eq .Tone "red"}}badge-red{{else}}badge-neutral{{end}}">{{.Status}}</span>
+      </div>
+      <div class="readiness-detail">{{.Detail}}</div>
+    </div>
+    {{end}}
+  </div>
+
+  {{if .Message}}<div class="alert alert-ok" role="status">{{.Message}}</div>{{end}}
+  {{if .Error}}<div class="alert alert-error" role="alert">{{.Error}}</div>{{end}}
+
+  {{if .FirstRun}}
+  <!-- ==================== FIRST-RUN GUIDED 4-STEP WIZARD ==================== -->
+  <form id="setup-wizard-form" method="post" action="/setup" hx-post="/setup" hx-target="#setup-panel" hx-swap="outerHTML" novalidate>
+    <div data-wizard data-initial-step="{{.ActiveStep}}">
+      <input type="hidden" name="wizard_mode" value="1">
+      <input type="hidden" name="wizard_step" value="{{.ActiveStep}}">
+      <input type="hidden" name="wizard_confirmed" value="{{if eq .ActiveStep 4}}1{{else}}0{{end}}">
+
+      <ol class="stepper" aria-label="Setup progress">
+        <li>
+          <button type="button" class="step-tab {{if eq .ActiveStep 1}}is-active{{end}}" data-wizard-jump="1">
+            <span class="step-num">1</span>
+            <span class="step-meta"><span class="step-kicker">Step 1 of 4</span><span class="step-name">Administrator</span></span>
+          </button>
+        </li>
+        <li>
+          <button type="button" class="step-tab {{if eq .ActiveStep 2}}is-active{{end}}" data-wizard-jump="2">
+            <span class="step-num">2</span>
+            <span class="step-meta"><span class="step-kicker">Step 2 of 4</span><span class="step-name">Identity &amp; RADIUS</span></span>
+          </button>
+        </li>
+        <li>
+          <button type="button" class="step-tab {{if eq .ActiveStep 3}}is-active{{end}}" data-wizard-jump="3">
+            <span class="step-num">3</span>
+            <span class="step-meta"><span class="step-kicker">Step 3 of 4</span><span class="step-name">OpenVPN &amp; PKI</span></span>
+          </button>
+        </li>
+        <li>
+          <button type="button" class="step-tab {{if eq .ActiveStep 4}}is-active{{end}}" data-wizard-jump="4">
+            <span class="step-num">4</span>
+            <span class="step-meta"><span class="step-kicker">Step 4 of 4</span><span class="step-name">Review &amp; Save</span></span>
+          </button>
+        </li>
+      </ol>
+
+      <!-- STEP 1: Create Portal Administrator -->
+      <section class="card" data-wizard-step="1" {{if ne .ActiveStep 1}}hidden{{end}}>
+        <div class="card-head">
+          <div>
+            <h3>Create portal administrator</h3>
+            <div class="card-desc">Signs in to this web console only (separate from OpenVPN user access). Additional administrators can be managed later under Admin Accounts.</div>
+          </div>
+        </div>
+        <div class="form-grid">
+          <label class="full">Administrator username
+            <input type="text" name="admin_username" value="{{.AdminUsername}}" required autocomplete="username" placeholder="e.g. ops-admin"
+              class="{{if fieldErr .FieldErrors "admin_username"}}input-invalid{{end}}">
+            <span class="field-hint">1–64 letters, numbers, dots, underscores, or hyphens.</span>
+            {{if fieldErr .FieldErrors "admin_username"}}<span class="field-error">{{fieldErr .FieldErrors "admin_username"}}</span>{{end}}
+          </label>
+          <label>Password
+            <div class="pw-wrap">
+              <input id="setup-admin-pw" type="password" name="admin_password" required minlength="8" autocomplete="new-password" placeholder="At least 8 characters"
+                class="{{if fieldErr .FieldErrors "admin_password"}}input-invalid{{end}}">
+              <button type="button" class="pw-toggle" data-toggle-password="setup-admin-pw" aria-pressed="false" aria-label="Show administrator password">Show</button>
+            </div>
+            {{if fieldErr .FieldErrors "admin_password"}}<span class="field-error">{{fieldErr .FieldErrors "admin_password"}}</span>{{end}}
+          </label>
+          <label>Confirm password
+            <div class="pw-wrap">
+              <input id="setup-admin-pw-confirm" type="password" name="admin_password_confirm" required minlength="8" autocomplete="new-password" placeholder="Re-enter password"
+                class="{{if fieldErr .FieldErrors "admin_password_confirm"}}input-invalid{{end}}">
+              <button type="button" class="pw-toggle" data-toggle-password="setup-admin-pw-confirm" aria-pressed="false" aria-label="Show confirmation password">Show</button>
+            </div>
+            {{if fieldErr .FieldErrors "admin_password_confirm"}}<span class="field-error">{{fieldErr .FieldErrors "admin_password_confirm"}}</span>{{end}}
+          </label>
+        </div>
+        <div class="wizard-footer">
+          <span class="field-hint">Passwords are never echoed back on validation errors.</span>
+          <button type="button" class="btn btn-primary" data-wizard-next>Next: Identity &amp; RADIUS →</button>
+        </div>
+      </section>
+
+      <!-- STEP 2: NAS Identity, RADIUS & MFA -->
+      <section class="card" data-wizard-step="2" {{if ne .ActiveStep 2}}hidden{{end}}>
+        <div class="card-head">
+          <div>
+            <h3>NAS identity, RADIUS authentication &amp; RFC 5176 DAS</h3>
+            <div class="card-desc">Configure how OpenVPN authenticates users, enforces MFA, and receives live Disconnect-Requests.</div>
+          </div>
+        </div>
+        <div class="form-grid">
+          <label>NAS-Identifier
+            <input type="text" name="nas_identifier" value="{{.Config.ServerInfo.Identifier}}" required
+              class="{{if fieldErr .FieldErrors "nas_identifier"}}input-invalid{{end}}">
+            {{if fieldErr .FieldErrors "nas_identifier"}}<span class="field-error">{{fieldErr .FieldErrors "nas_identifier"}}</span>{{end}}
+          </label>
+          <label>NAS-IP-Address (OpenVPN Server IP)
+            <input type="text" name="nas_ip" value="{{.Config.ServerInfo.IpAddress}}" required
+              class="{{if fieldErr .FieldErrors "nas_ip"}}input-invalid{{end}}">
+            {{if fieldErr .FieldErrors "nas_ip"}}<span class="field-error">{{fieldErr .FieldErrors "nas_ip"}}</span>{{end}}
+          </label>
+          <label>Authentication policy
+            <select name="auth_policy" data-auth-policy-select>
+              <option value="radius_only" {{if eq .Config.AuthPolicy "radius_only"}}selected{{end}}>RADIUS only (no LDAP or local fallback)</option>
+              <option value="chain" {{if eq .Config.AuthPolicy "chain"}}selected{{end}}>Ordered chain (RADIUS / LDAP / Local)</option>
+            </select>
+          </label>
+          <label data-chain-only {{if ne .Config.AuthPolicy "chain"}}hidden{{end}}>Ordered chain sequence
+            <input type="text" name="auth_order" value="{{join .Config.AuthOrder ","}}" placeholder="radius,ldap,local">
+            <span class="field-hint">Evaluated left-to-right only when Ordered chain is active.</span>
+          </label>
+          <label>MFA experience
+            <select name="radius_mfa_mode">
+              <option value="phone_wait" {{if ne .Config.Radius.MFAMode "code"}}selected{{end}}>Approve on phone (push notification, no OTP/OK prompt)</option>
+              <option value="code" {{if eq .Config.Radius.MFAMode "code"}}selected{{end}}>Verification code (Access-Challenge / OpenVPN CRV1)</option>
+            </select>
+          </label>
+          <label>RADIUS decision timeout (seconds)
+            <input type="number" name="radius_auth_timeout" value="{{.Config.Radius.AuthTimeoutSeconds}}" min="5" max="180"
+              class="{{if fieldErr .FieldErrors "radius_auth_timeout"}}input-invalid{{end}}">
+            <span class="field-hint">Recommended 65s to cover a 60s phone approval window.</span>
+            {{if fieldErr .FieldErrors "radius_auth_timeout"}}<span class="field-error">{{fieldErr .FieldErrors "radius_auth_timeout"}}</span>{{end}}
+          </label>
+          <label class="checkbox-row full"><input type="checkbox" name="require_portal_user" {{if .Config.RequirePortalUser}}checked{{end}}> Require VPN user to be explicitly enabled in Portal</label>
+          <label class="checkbox-row"><input type="checkbox" name="radius_enabled" {{if .Config.Radius.Enabled}}checked{{end}}> Enable external RADIUS client</label>
+          <label class="checkbox-row"><input type="checkbox" name="radius_auth_only" {{if .Config.Radius.AuthenticationOnly}}checked{{end}}> Authentication only (skip accounting)</label>
+          <label>RADIUS Auth server (host:1812)
+            <input type="text" name="radius_auth_server" value="{{.Config.Radius.Authentication.Server}}" placeholder="10.10.10.124:1812">
+          </label>
+          <label>RADIUS Auth shared secret
+            <div class="pw-wrap">
+              <input id="setup-rad-auth-sec" type="password" name="radius_auth_secret" placeholder="Shared secret">
+              <button type="button" class="pw-toggle" data-toggle-password="setup-rad-auth-sec" aria-pressed="false" aria-label="Show RADIUS auth secret">Show</button>
+            </div>
+          </label>
+          <label>RADIUS Accounting server (host:1813)
+            <input type="text" name="radius_acct_server" value="{{.Config.Radius.Accounting.Server}}" placeholder="10.10.10.124:1813">
+          </label>
+          <label>RADIUS Accounting shared secret
+            <div class="pw-wrap">
+              <input id="setup-rad-acct-sec" type="password" name="radius_acct_secret" placeholder="Shared secret">
+              <button type="button" class="pw-toggle" data-toggle-password="setup-rad-acct-sec" aria-pressed="false" aria-label="Show RADIUS accounting secret">Show</button>
+            </div>
+          </label>
+          <label class="checkbox-row full"><input type="checkbox" name="das_enabled" {{if .Config.Radius.Disconnect.Enabled}}checked{{end}}> Enable RFC 5176 Disconnect-Message listener (UDP 3799)</label>
+          <label>DAS listen address
+            <input type="text" name="das_listen_addr" value="{{.Config.Radius.Disconnect.ListenAddr}}" placeholder=":3799">
+          </label>
+          <label>RFC 5176 DAS shared secret
+            <div class="pw-wrap">
+              <input id="setup-das-sec" type="password" name="das_secret" placeholder="DAS shared secret">
+              <button type="button" class="pw-toggle" data-toggle-password="setup-das-sec" aria-pressed="false" aria-label="Show DAS secret">Show</button>
+            </div>
+          </label>
+          <label class="full">DAS allowed client IPs / CIDRs (required — fail-closed when empty)
+            <input type="text" name="das_allowed_clients" value="{{join .Config.Radius.Disconnect.AllowedClients ","}}" placeholder="127.0.0.1, 10.10.10.124">
+          </label>
+        </div>
+        <div class="wizard-footer">
+          <button type="button" class="btn btn-outline" data-wizard-prev>← Back</button>
+          <button type="button" class="btn btn-primary" data-wizard-next>Next: OpenVPN &amp; PKI →</button>
+        </div>
+      </section>
+
+      <!-- STEP 3: OpenVPN 2.x & PQC PKI -->
+      <section class="card" data-wizard-step="3" {{if ne .ActiveStep 3}}hidden{{end}}>
+        <div class="card-head">
+          <div>
+            <h3>OpenVPN 2.x management &amp; Post-Quantum PKI</h3>
+            <div class="card-desc">Configure management socket access for live tunnel teardown and default `.ovpn` profile parameters.</div>
+          </div>
+        </div>
+        <div class="form-grid">
+          <label>Management network
+            <select name="ovpn_mgmt_network">
+              <option value="tcp" {{if eq .Config.OpenVPN.ManagementNetwork "tcp"}}selected{{end}}>tcp</option>
+              <option value="unix" {{if eq .Config.OpenVPN.ManagementNetwork "unix"}}selected{{end}}>unix</option>
+            </select>
+          </label>
+          <label>Management address
+            <input type="text" name="ovpn_mgmt_addr" value="{{.Config.OpenVPN.ManagementAddress}}" placeholder="127.0.0.1:7505">
+          </label>
+          <label>Management password (optional)
+            <div class="pw-wrap">
+              <input id="setup-mgmt-pw" type="password" name="ovpn_mgmt_password" placeholder="Optional management password">
+              <button type="button" class="pw-toggle" data-toggle-password="setup-mgmt-pw" aria-pressed="false" aria-label="Show management password">Show</button>
+            </div>
+          </label>
+          <label>Interim sync interval (seconds)
+            <input type="number" name="ovpn_interim_sync" value="{{.Config.OpenVPN.InterimSyncSeconds}}" min="0">
+          </label>
+          <label>Public VPN hostname (for .ovpn downloads)
+            <input type="text" name="ovpn_remote_host" value="{{.Config.OpenVPN.RemoteHost}}"
+              class="{{if fieldErr .FieldErrors "ovpn_remote_host"}}input-invalid{{end}}">
+            {{if fieldErr .FieldErrors "ovpn_remote_host"}}<span class="field-error">{{fieldErr .FieldErrors "ovpn_remote_host"}}</span>{{end}}
+          </label>
+          <label>Public VPN port &amp; protocol
+            <div class="inline-form">
+              <input type="number" name="ovpn_remote_port" value="{{.Config.OpenVPN.RemotePort}}" min="1" max="65535" style="max-width:120px">
+              <select name="ovpn_proto">
+                <option value="udp" {{if eq .Config.OpenVPN.Proto "udp"}}selected{{end}}>udp</option>
+                <option value="tcp" {{if eq .Config.OpenVPN.Proto "tcp"}}selected{{end}}>tcp</option>
+              </select>
+            </div>
+          </label>
+          <label class="full">TLS 1.3 key exchange groups
+            <input type="text" name="ovpn_tls_groups" value="{{.Config.OpenVPN.TLSGroups}}"
+              class="{{if fieldErr .FieldErrors "ovpn_tls_groups"}}input-invalid{{end}}">
+            {{if fieldErr .FieldErrors "ovpn_tls_groups"}}<span class="field-error">{{fieldErr .FieldErrors "ovpn_tls_groups"}}</span>{{end}}
+          </label>
+          <label>Data ciphers
+            <input type="text" name="ovpn_data_ciphers" value="{{.Config.OpenVPN.DataCiphers}}">
+          </label>
+          <label>Default certificate algorithm
+            <select name="pki_algorithm">
+              <option value="ML-DSA-65" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-65"}}selected{{end}}>ML-DSA-65 (FIPS 204 PQC - Recommended)</option>
+              <option value="ML-DSA-87" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-87"}}selected{{end}}>ML-DSA-87 (FIPS 204 Level 5)</option>
+              <option value="ML-DSA-44" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-44"}}selected{{end}}>ML-DSA-44 (FIPS 204 Compact)</option>
+              <option value="SLH-DSA-SHA2-128s" {{if eq .Config.PKI.DefaultAlgorithm "SLH-DSA-SHA2-128s"}}selected{{end}}>SLH-DSA-SHA2-128s (FIPS 205)</option>
+              <option value="ED25519" {{if eq .Config.PKI.DefaultAlgorithm "ED25519"}}selected{{end}}>Ed25519 (Classical fallback)</option>
+            </select>
+          </label>
+          <label>PKI organization
+            <input type="text" name="pki_org" value="{{.Config.PKI.Organization}}">
+          </label>
+          <label>Log level
+            <select name="log_level">
+              <option value="info" {{if eq .Config.LogLevel "info"}}selected{{end}}>info</option>
+              <option value="debug" {{if eq .Config.LogLevel "debug"}}selected{{end}}>debug</option>
+              <option value="warn" {{if eq .Config.LogLevel "warn"}}selected{{end}}>warn</option>
+              <option value="error" {{if eq .Config.LogLevel "error"}}selected{{end}}>error</option>
+            </select>
+          </label>
+        </div>
+        <div class="wizard-footer">
+          <button type="button" class="btn btn-outline" data-wizard-prev>← Back</button>
+          <button type="button" class="btn btn-primary" data-wizard-next>Next: Review &amp; Save →</button>
+        </div>
+      </section>
+
+      <!-- STEP 4: Review & One Final Save -->
+      <section class="card" data-wizard-step="4" {{if ne .ActiveStep 4}}hidden{{end}}>
+        <div class="card-head">
+          <div>
+            <h3>Review settings &amp; complete setup</h3>
+            <div class="card-desc">Confirm your configuration below. Submitting creates the first portal administrator, saves encrypted settings to PostgreSQL, and locks the initial setup wizard.</div>
+          </div>
+        </div>
+        <div class="review-grid">
+          <div class="card" style="background:var(--muted)">
+            <div class="card-head"><h3>Administrator &amp; Auth</h3></div>
+            <div class="kv-list">
+              <div class="kv-row"><span class="kv-k">Portal Administrator</span><strong data-review="admin_username">{{if .AdminUsername}}{{.AdminUsername}}{{else}}Not entered{{end}}</strong></div>
+              <div class="kv-row"><span class="kv-k">Admin Password</span><span data-review="admin_password">Configured on Step 1</span></div>
+              <div class="kv-row"><span class="kv-k">NAS Identity</span><span class="mono" data-review="nas_identity">{{.Config.ServerInfo.Identifier}} ({{.Config.ServerInfo.IpAddress}})</span></div>
+              <div class="kv-row"><span class="kv-k">Auth Policy</span><span data-review="auth_policy">{{.Config.AuthPolicy}}</span></div>
+              <div class="kv-row"><span class="kv-k">MFA Mode</span><span data-review="mfa_mode">{{if eq .Config.Radius.MFAMode "code"}}Verification code (CRV1){{else}}Approve on phone{{end}}</span></div>
+            </div>
+          </div>
+          <div class="card" style="background:var(--muted)">
+            <div class="card-head"><h3>RADIUS, OpenVPN &amp; PKI</h3></div>
+            <div class="kv-list">
+              <div class="kv-row"><span class="kv-k">RADIUS Auth</span><span class="mono" data-review="radius_auth">{{.Config.Radius.Authentication.Server}}</span></div>
+              <div class="kv-row"><span class="kv-k">RFC 5176 DAS</span><span class="mono" data-review="das">{{.Config.Radius.Disconnect.ListenAddr}}</span></div>
+              <div class="kv-row"><span class="kv-k">OpenVPN Management</span><span class="mono" data-review="ovpn_mgmt">{{.Config.OpenVPN.ManagementNetwork}}://{{.Config.OpenVPN.ManagementAddress}}</span></div>
+              <div class="kv-row"><span class="kv-k">Public VPN Endpoint</span><span class="mono" data-review="ovpn_remote">{{.Config.OpenVPN.RemoteHost}}:{{.Config.OpenVPN.RemotePort}}/{{.Config.OpenVPN.Proto}}</span></div>
+              <div class="kv-row"><span class="kv-k">Default PKI Algorithm</span><span data-review="pki_alg">{{.Config.PKI.DefaultAlgorithm}}</span></div>
+            </div>
+          </div>
+        </div>
+        <div class="wizard-footer">
+          <button type="button" class="btn btn-outline" data-wizard-prev>← Back</button>
+          <button type="submit" class="btn btn-primary" data-wizard-submit data-pending-text="Completing setup…" {{if ne .ActiveStep 4}}disabled{{end}}>Complete setup &amp; sign in</button>
+        </div>
+      </section>
+    </div>
+  </form>
+
+  {{else}}
+  <!-- ==================== AUTHENTICATED SYSTEM SETTINGS ==================== -->
+  <div class="card mb">
+    <div class="card-head" style="margin-bottom:0">
+      <div>
+        <h3>Portal Administrators</h3>
+        <div class="card-desc">Administrator accounts are managed separately from system configuration to prevent accidental credential overwrites.</div>
+      </div>
+      <a class="btn btn-outline" href="/ui/admins" hx-get="/ui/admins" hx-target="#page-content" hx-push-url="true">Open Admin Accounts →</a>
     </div>
   </div>
 
-  {{if .Message}}<div class="alert alert-ok">{{.Message}}</div>{{end}}
-  {{if .Error}}<div class="alert alert-error">{{.Error}}</div>{{end}}
-  <div id="setup-feedback"></div>
-
-  <form hx-post="{{if .FirstRun}}/setup{{else}}/ui/setup{{end}}" hx-target="#setup-panel" hx-swap="outerHTML">
+  <form hx-post="/ui/setup" hx-target="#setup-panel" hx-swap="outerHTML">
     <div class="card mb">
-      <div class="card-head"><h3><span class="step-badge">1</span>Portal Admin Account</h3></div>
-      <div class="form-grid">
-        <label>Admin Username
-          <input type="text" name="admin_username" value="{{.AdminUsername}}" {{if .FirstRun}}required{{end}} placeholder="admin">
-        </label>
-        <label>Admin Password {{if not .FirstRun}}<span class="muted" style="font-weight:400">(leave blank to keep current)</span>{{end}}
-          <input type="password" name="admin_password" {{if .FirstRun}}required{{end}} placeholder="{{if .FirstRun}}Set strong admin password{{else}}••••••••••••{{end}}">
-        </label>
-      </div>
-    </div>
-
-    <div class="card mb">
-      <div class="card-head"><h3><span class="step-badge">2</span>NAS Identity &amp; Authentication Policy</h3></div>
+      <div class="card-head"><h3>NAS Identity &amp; Authentication Policy</h3></div>
       <div class="form-grid">
         <label>NAS-Identifier
-          <input type="text" name="nas_identifier" value="{{.Config.ServerInfo.Identifier}}" required>
+          <input type="text" name="nas_identifier" value="{{.Config.ServerInfo.Identifier}}" required
+            class="{{if fieldErr .FieldErrors "nas_identifier"}}input-invalid{{end}}">
+          {{if fieldErr .FieldErrors "nas_identifier"}}<span class="field-error">{{fieldErr .FieldErrors "nas_identifier"}}</span>{{end}}
         </label>
         <label>NAS-IP-Address (OpenVPN Server IP)
-          <input type="text" name="nas_ip" value="{{.Config.ServerInfo.IpAddress}}" required>
+          <input type="text" name="nas_ip" value="{{.Config.ServerInfo.IpAddress}}" required
+            class="{{if fieldErr .FieldErrors "nas_ip"}}input-invalid{{end}}">
+          {{if fieldErr .FieldErrors "nas_ip"}}<span class="field-error">{{fieldErr .FieldErrors "nas_ip"}}</span>{{end}}
         </label>
-        <label>Authentication Policy
-          <select name="auth_policy">
-            <option value="radius_only" {{if eq .Config.AuthPolicy "radius_only"}}selected{{end}}>RADIUS Only (No LDAP / Local fallback)</option>
-            <option value="chain" {{if eq .Config.AuthPolicy "chain"}}selected{{end}}>Ordered Chain (RADIUS / LDAP / Local)</option>
+        <label>Authentication policy
+          <select name="auth_policy" data-auth-policy-select>
+            <option value="radius_only" {{if eq .Config.AuthPolicy "radius_only"}}selected{{end}}>RADIUS only (no LDAP or local fallback)</option>
+            <option value="chain" {{if eq .Config.AuthPolicy "chain"}}selected{{end}}>Ordered chain (RADIUS / LDAP / Local)</option>
           </select>
         </label>
-        <label>Auth Chain Order (when Chain mode)
+        <label data-chain-only {{if ne .Config.AuthPolicy "chain"}}hidden{{end}}>Ordered chain sequence
           <input type="text" name="auth_order" value="{{join .Config.AuthOrder ","}}">
         </label>
         <label class="checkbox-row full"><input type="checkbox" name="require_portal_user" {{if .Config.RequirePortalUser}}checked{{end}}> Require VPN user to be explicitly enabled in Portal</label>
-        <label>Log Level
+        <label>Log level
           <select name="log_level">
             <option value="info" {{if eq .Config.LogLevel "info"}}selected{{end}}>info</option>
             <option value="debug" {{if eq .Config.LogLevel "debug"}}selected{{end}}>debug</option>
@@ -86,101 +372,114 @@
     </div>
 
     <div class="card mb">
-      <div class="card-head"><h3><span class="step-badge">3</span>External RADIUS Client, MFA &amp; RFC 5176 DAS</h3></div>
+      <div class="card-head"><h3>External RADIUS Client, MFA &amp; RFC 5176 DAS</h3></div>
       <div class="form-grid">
-        <label class="checkbox-row"><input type="checkbox" name="radius_enabled" {{if .Config.Radius.Enabled}}checked{{end}}> Enable External RADIUS Client</label>
-        <label class="checkbox-row"><input type="checkbox" name="radius_auth_only" {{if .Config.Radius.AuthenticationOnly}}checked{{end}}> Authentication Only (Skip Accounting)</label>
-        <label>MFA UX Mode
+        <label class="checkbox-row"><input type="checkbox" name="radius_enabled" {{if .Config.Radius.Enabled}}checked{{end}}> Enable external RADIUS client</label>
+        <label class="checkbox-row"><input type="checkbox" name="radius_auth_only" {{if .Config.Radius.AuthenticationOnly}}checked{{end}}> Authentication only (skip accounting)</label>
+        <label>MFA experience
           <select name="radius_mfa_mode">
-            <option value="phone_wait" {{if ne .Config.Radius.MFAMode "code"}}selected{{end}}>phone_wait (Push Approve/Deny on Phone, No OTP/OK)</option>
-            <option value="code" {{if eq .Config.Radius.MFAMode "code"}}selected{{end}}>code (Access-Challenge + Exact State + OpenVPN CRV1)</option>
+            <option value="phone_wait" {{if ne .Config.Radius.MFAMode "code"}}selected{{end}}>Approve on phone (push notification, no OTP/OK prompt)</option>
+            <option value="code" {{if eq .Config.Radius.MFAMode "code"}}selected{{end}}>Verification code (Access-Challenge / OpenVPN CRV1)</option>
           </select>
         </label>
-        <label>RADIUS Auth Decision Timeout (sec, aligned for 60s push)
-          <input type="number" name="radius_auth_timeout" value="{{.Config.Radius.AuthTimeoutSeconds}}">
+        <label>RADIUS decision timeout (seconds)
+          <input type="number" name="radius_auth_timeout" value="{{.Config.Radius.AuthTimeoutSeconds}}" min="5" max="180">
         </label>
-        <label>RADIUS Auth Server (host:1812)
+        <label>RADIUS Auth server (host:1812)
           <input type="text" name="radius_auth_server" value="{{.Config.Radius.Authentication.Server}}">
         </label>
-        <label><span class="label-row"><span>RADIUS Auth Secret</span>{{if .HasAuthSecret}}<span class="badge badge-green">Encrypted</span>{{end}}</span>
-          <input type="password" name="radius_auth_secret" placeholder="{{if .HasAuthSecret}}Leave blank to keep stored secret{{else}}Shared secret{{end}}">
+        <label><span class="label-row"><span>RADIUS Auth secret</span>{{if .HasAuthSecret}}<span class="badge badge-green">Stored</span>{{end}}</span>
+          <div class="pw-wrap">
+            <input id="cfg-rad-auth-sec" type="password" name="radius_auth_secret" placeholder="{{if .HasAuthSecret}}Leave blank to keep stored secret{{else}}Shared secret{{end}}">
+            <button type="button" class="pw-toggle" data-toggle-password="cfg-rad-auth-sec" aria-pressed="false" aria-label="Show RADIUS auth secret">Show</button>
+          </div>
         </label>
-        <label>RADIUS Acct Server (host:1813)
+        <label>RADIUS Accounting server (host:1813)
           <input type="text" name="radius_acct_server" value="{{.Config.Radius.Accounting.Server}}">
         </label>
-        <label><span class="label-row"><span>RADIUS Acct Secret</span>{{if .HasAcctSecret}}<span class="badge badge-green">Encrypted</span>{{end}}</span>
-          <input type="password" name="radius_acct_secret" placeholder="{{if .HasAcctSecret}}Leave blank to keep stored secret{{else}}Shared secret{{end}}">
+        <label><span class="label-row"><span>RADIUS Accounting secret</span>{{if .HasAcctSecret}}<span class="badge badge-green">Stored</span>{{end}}</span>
+          <div class="pw-wrap">
+            <input id="cfg-rad-acct-sec" type="password" name="radius_acct_secret" placeholder="{{if .HasAcctSecret}}Leave blank to keep stored secret{{else}}Shared secret{{end}}">
+            <button type="button" class="pw-toggle" data-toggle-password="cfg-rad-acct-sec" aria-pressed="false" aria-label="Show RADIUS accounting secret">Show</button>
+          </div>
         </label>
-        <label class="checkbox-row full"><input type="checkbox" name="das_enabled" {{if .Config.Radius.Disconnect.Enabled}}checked{{end}}> Enable RFC 5176 Disconnect-Message Listener (DAS, UDP 3799)</label>
-        <label>DAS Listen Address (UDP)
+        <label class="checkbox-row full"><input type="checkbox" name="das_enabled" {{if .Config.Radius.Disconnect.Enabled}}checked{{end}}> Enable RFC 5176 Disconnect-Message listener (UDP 3799)</label>
+        <label>DAS listen address (UDP)
           <input type="text" name="das_listen_addr" value="{{.Config.Radius.Disconnect.ListenAddr}}">
         </label>
-        <label><span class="label-row"><span>RFC 5176 DAS Secret</span>{{if .HasDASSecret}}<span class="badge badge-green">Encrypted</span>{{end}}</span>
-          <input type="password" name="das_secret" placeholder="{{if .HasDASSecret}}Leave blank to keep stored secret{{else}}DAS secret{{end}}">
+        <label><span class="label-row"><span>RFC 5176 DAS secret</span>{{if .HasDASSecret}}<span class="badge badge-green">Stored</span>{{end}}</span>
+          <div class="pw-wrap">
+            <input id="cfg-das-sec" type="password" name="das_secret" placeholder="{{if .HasDASSecret}}Leave blank to keep stored secret{{else}}DAS secret{{end}}">
+            <button type="button" class="pw-toggle" data-toggle-password="cfg-das-sec" aria-pressed="false" aria-label="Show DAS secret">Show</button>
+          </div>
         </label>
-        <label class="full">DAS Explicit Allowed Client IPs / CIDRs (fail-closed when empty)
+        <label class="full">DAS allowed client IPs / CIDRs (fail-closed when empty)
           <input type="text" name="das_allowed_clients" value="{{join .Config.Radius.Disconnect.AllowedClients ","}}" placeholder="127.0.0.1, 10.10.10.124">
         </label>
       </div>
     </div>
 
     <div class="card mb">
-      <div class="card-head"><h3><span class="step-badge">4</span>OpenVPN 2.x Community Edition &amp; Post-Quantum (PQC) PKI</h3></div>
+      <div class="card-head"><h3>OpenVPN 2.x &amp; Post-Quantum PKI</h3></div>
       <div class="form-grid">
-        <label>Management Network
+        <label>Management network
           <select name="ovpn_mgmt_network">
             <option value="tcp" {{if eq .Config.OpenVPN.ManagementNetwork "tcp"}}selected{{end}}>tcp</option>
             <option value="unix" {{if eq .Config.OpenVPN.ManagementNetwork "unix"}}selected{{end}}>unix</option>
           </select>
         </label>
-        <label>Management Address
+        <label>Management address
           <input type="text" name="ovpn_mgmt_addr" value="{{.Config.OpenVPN.ManagementAddress}}" placeholder="127.0.0.1:7505">
         </label>
-        <label><span class="label-row"><span>Management Password</span>{{if .HasMgmtPass}}<span class="badge badge-green">Encrypted</span>{{end}}</span>
-          <input type="password" name="ovpn_mgmt_password" placeholder="Optional">
+        <label><span class="label-row"><span>Management password</span>{{if .HasMgmtPass}}<span class="badge badge-green">Stored</span>{{end}}</span>
+          <div class="pw-wrap">
+            <input id="cfg-mgmt-pw" type="password" name="ovpn_mgmt_password" placeholder="Leave blank to keep stored password">
+            <button type="button" class="pw-toggle" data-toggle-password="cfg-mgmt-pw" aria-pressed="false" aria-label="Show management password">Show</button>
+          </div>
         </label>
-        <label>Interim Sync Interval (seconds)
-          <input type="number" name="ovpn_interim_sync" value="{{.Config.OpenVPN.InterimSyncSeconds}}">
+        <label>Interim sync interval (seconds)
+          <input type="number" name="ovpn_interim_sync" value="{{.Config.OpenVPN.InterimSyncSeconds}}" min="0">
         </label>
-        <label>Public VPN Host (for .ovpn downloads)
+        <label>Public VPN hostname
           <input type="text" name="ovpn_remote_host" value="{{.Config.OpenVPN.RemoteHost}}">
         </label>
-        <label>Public VPN Port / Proto
+        <label>Public VPN port &amp; protocol
           <div class="inline-form">
-            <input type="number" name="ovpn_remote_port" value="{{.Config.OpenVPN.RemotePort}}" style="max-width:110px">
+            <input type="number" name="ovpn_remote_port" value="{{.Config.OpenVPN.RemotePort}}" style="max-width:120px">
             <select name="ovpn_proto">
               <option value="udp" {{if eq .Config.OpenVPN.Proto "udp"}}selected{{end}}>udp</option>
               <option value="tcp" {{if eq .Config.OpenVPN.Proto "tcp"}}selected{{end}}>tcp</option>
             </select>
           </div>
         </label>
-        <label class="full">TLS 1.3 PQC Hybrid Groups
+        <label class="full">TLS 1.3 key exchange groups
           <input type="text" name="ovpn_tls_groups" value="{{.Config.OpenVPN.TLSGroups}}">
         </label>
-        <label>Data Ciphers (256-bit AEAD)
+        <label>Data ciphers
           <input type="text" name="ovpn_data_ciphers" value="{{.Config.OpenVPN.DataCiphers}}">
         </label>
-        <label>Default PQC Cert Algorithm
+        <label>Default certificate algorithm
           <select name="pki_algorithm">
             <option value="ML-DSA-65" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-65"}}selected{{end}}>ML-DSA-65 (FIPS 204 PQC - Recommended)</option>
-            <option value="ML-DSA-87" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-87"}}selected{{end}}>ML-DSA-87 (FIPS 204 PQC - Level 5)</option>
-            <option value="ML-DSA-44" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-44"}}selected{{end}}>ML-DSA-44 (FIPS 204 PQC - Level 2)</option>
-            <option value="SLH-DSA-SHA2-128s" {{if eq .Config.PKI.DefaultAlgorithm "SLH-DSA-SHA2-128s"}}selected{{end}}>SLH-DSA-SHA2-128s (FIPS 205 PQC)</option>
-            <option value="ED25519" {{if eq .Config.PKI.DefaultAlgorithm "ED25519"}}selected{{end}}>Ed25519 (Classical)</option>
+            <option value="ML-DSA-87" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-87"}}selected{{end}}>ML-DSA-87 (FIPS 204 Level 5)</option>
+            <option value="ML-DSA-44" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-44"}}selected{{end}}>ML-DSA-44 (FIPS 204 Compact)</option>
+            <option value="SLH-DSA-SHA2-128s" {{if eq .Config.PKI.DefaultAlgorithm "SLH-DSA-SHA2-128s"}}selected{{end}}>SLH-DSA-SHA2-128s (FIPS 205)</option>
+            <option value="ED25519" {{if eq .Config.PKI.DefaultAlgorithm "ED25519"}}selected{{end}}>Ed25519 (Classical fallback)</option>
           </select>
         </label>
-        <label>PKI Organization
+        <label>PKI organization
           <input type="text" name="pki_org" value="{{.Config.PKI.Organization}}">
         </label>
-        <label>OpenVPN PKI Export Directory (server-controlled)
+        <label>OpenVPN PKI export directory (server-controlled)
           <input type="text" value="{{.Config.PKI.ExportDir}}" disabled>
         </label>
       </div>
     </div>
 
     <div class="actions">
-      <button type="submit" class="btn btn-primary">{{if .FirstRun}}Complete Setup &amp; Enter Portal{{else}}Save All Settings to PostgreSQL{{end}}</button>
+      <button type="submit" class="btn btn-primary" data-pending-text="Saving…">Save system settings</button>
     </div>
   </form>
+  {{end}}
 </div>
 {{end}}

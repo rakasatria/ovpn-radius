@@ -113,11 +113,31 @@ MASTER_KEY=<output-of-openssl-rand-hex-32>
 
 ### 3. Install & Start systemd Service
 
+Keep `ovpn-radius.service` on its dedicated `User=ovpnradius` UID (separate from OpenVPN's `User=openvpn`), sharing `/run/openvpn/server.sock` and `/run/openvpn/tmp` via the `ovpnradius` group:
+
 ```bash
 sudo cp deploy/systemd/ovpn-radius.service /etc/systemd/system/ovpn-radius.service
+sudo cp deploy/systemd/ovpn-radius-tmpfiles.conf /etc/tmpfiles.d/ovpn-radius.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/ovpn-radius.conf
 sudo systemctl daemon-reload
 sudo systemctl enable --now ovpn-radius
 sudo systemctl status ovpn-radius
+```
+
+### 4. Debian/Ubuntu OpenVPN `LimitNPROC` Sizing & Preflight Check
+
+Debian and Ubuntu ship `openvpn-server@.service` with `LimitNPROC=10`. Because each Go `ovpn-radius auth` hook and detached `auth-worker` spawns multiple Go runtime threads, leaving `LimitNPROC=10` (especially if services share a UID) causes `fork/exec ... resource temporarily unavailable` (`EAGAIN`) before any RADIUS or LDAP packet is sent.
+
+Install the instance drop-in override (`LimitNPROC >= 16 + 10 * max_simultaneous_auths`; minimum `48`, `128` recommended):
+
+```bash
+sudo mkdir -p /etc/systemd/system/openvpn-server@server.service.d
+sudo cp deploy/systemd/openvpn-server-override.conf /etc/systemd/system/openvpn-server@server.service.d/ovpn-radius.conf
+sudo systemctl daemon-reload
+sudo systemctl restart openvpn-server@server
+
+# Verify host limits, tmp-dir permissions, management socket group access, DB, and PQC readiness
+sudo -u ovpnradius /usr/local/bin/ovpn-radius preflight --tmp-dir /run/openvpn/tmp
 ```
 
 ---
@@ -159,9 +179,10 @@ management 127.0.0.1 7505
 ```
 
 > **OpenVPN 2.x Client Support & Limits:**
-> - **OpenVPN 2.x (latest, 2.6+/2.7+)**: Supports deferred `auth-user-pass-verify` (`auth_control_file`, `auth_pending_file`, `auth_failed_reason_file`), `hand-window 70` for 60s `phone_wait` push approvals (zero OTP/OK prompt), and `CRV1` dynamic challenge-response (`code` mode) on OpenVPN 2.x CLI, OpenVPN Connect (v3+), Tunnelblick, and OpenVPN GUI.
+> - **OpenVPN 2.x (2.6.14 / 2.7.x)**: Uses standard silent deferred `auth-user-pass-verify` (`exit 2`, `auth_control_file`, `auth_failed_reason_file`). `auth_pending_file` is intentionally left empty (0 bytes) across RADIUS `phone_wait`, RADIUS `code` (`CRV1`), and `LDAP-only` flows so OpenVPN never rejects a blank pending method against client `IV_SSO`, and `hand-window 70` covers a 60s push approval window without OTP/OK prompts.
+> - **Deferred File & Session Lifecycle**: `ovpn-radius` writes only to existing OpenVPN-owned `auth_control_file` / `auth_failed_reason_file` (never `O_CREATE`), watches for handshake cancellation, and records `Authorized` (`auth_logs`), `Connecting` (pre-tunnel `sessions` row purged after 120s TTL or aborted `client-disconnect`), and `Active` (live tunnel with `Accounting-Start`). Late approvals after client cancellation are discarded with zero leftover files or session rows.
 > - **PQC (`ML-DSA-65` + `X25519MLKEM768`)**: Requires OpenVPN 2.x linked against OpenSSL 3.5+. Legacy clients without OpenSSL 3.5 can be issued `ED25519` or `ECDSA-P384` certificates from the same portal while keeping `tls-crypt` and `AES-256-GCM`.
-> - **Important**: Automated CI tests verify the full protocol flow using local synthetic RADIUS/Management/OpenVPN fixtures; real mobile phone push approval and live OpenVPN 2.x client UI behavior must still be verified in your staging environment.
+> - **Important**: Automated tests verify protocol, file-lifecycle, DAS confirmation, LDAP-only, and browser behaviors locally with synthetic fixtures; real mobile phone push approval and live OpenVPN 2.6.14 / 2.7.x + OpenLDAP 2.6.10 tunnel tests must still be re-run in staging with the new `0.2.1` binary.
 
 ---
 
@@ -241,7 +262,7 @@ echo "User-Name=alice,Acct-Session-Id=6d2a49f1-...,Framed-IP-Address=10.8.0.50" 
 
 ---
 
-## Cobra CLI Reference
+## CLI Reference
 
 ```text
 ovpn-radius [command]
@@ -254,6 +275,7 @@ Commands:
   disconnect  Send an RFC 5176 RADIUS Disconnect-Request packet to an OpenVPN NAS DAS listener
   pki         Manage Post-Quantum (ML-DSA / SLH-DSA) CA, Server/Client certs, CRL & .ovpn profiles
   migrate     Run PostgreSQL schema migrations
+  preflight   Verify RLIMIT_NPROC, env file, database, OpenVPN tmp-dir, management socket, and PQC readiness
   env         Print sanitized OpenVPN hook environment variables
 ```
 

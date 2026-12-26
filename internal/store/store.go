@@ -3,15 +3,21 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 )
 
 var (
-	ErrNotFound  = errors.New("record not found")
-	ErrDuplicate = errors.New("record already exists")
+	ErrNotFound        = errors.New("record not found")
+	ErrDuplicate       = errors.New("record already exists")
+	ErrLastActiveAdmin = errors.New("cannot disable the last active administrator")
+	ErrSelfLockout     = errors.New("cannot disable your own administrator account")
 )
 
 const (
+	AdminStatusActive   = "active"
+	AdminStatusDisabled = "disabled"
+
 	AuthSourceLocal = "local"
 	AuthSourceLDAP  = "ldap"
 
@@ -19,9 +25,13 @@ const (
 	UserStatusDisabled = "disabled"
 	UserStatusArchived = "archived"
 
-	SessionStatusAuthenticating = "authenticating"
+	SessionStatusAuthenticating = "authenticating" // legacy pre-connect status (treated as connecting)
+	SessionStatusConnecting     = "connecting"     // RADIUS/policy accepted; awaiting OpenVPN client-connect
 	SessionStatusActive         = "active"
 	SessionStatusStopped        = "stopped"
+
+	// DefaultConnectingSessionTTL bounds how long a pre-connect session may wait for client-connect before cleanup.
+	DefaultConnectingSessionTTL = 120 * time.Second
 
 	CertTypeServer = "server"
 	CertTypeClient = "client"
@@ -31,12 +41,28 @@ const (
 )
 
 type AdminUser struct {
-	ID           int64     `json:"id"`
-	Username     string    `json:"username"`
-	PasswordHash string    `json:"-"`
-	Role         string    `json:"role"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID                int64      `json:"id"`
+	Username          string     `json:"username"`
+	PasswordHash      string     `json:"-"`
+	Role              string     `json:"role"`
+	Status            string     `json:"status"` // "active", "disabled"
+	SessionVersion    int64      `json:"-"`
+	LastLoginAt       *time.Time `json:"last_login_at,omitempty"`
+	DisabledAt        *time.Time `json:"disabled_at,omitempty"`
+	PasswordChangedAt *time.Time `json:"password_changed_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+type AdminAuditLog struct {
+	ID             int64     `json:"id"`
+	ActorUsername  string    `json:"actor_username"`
+	Action         string    `json:"action"`
+	TargetUsername string    `json:"target_username"`
+	Result         string    `json:"result"`
+	Reason         string    `json:"reason"`
+	ClientIP       string    `json:"client_ip"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 type UserAttribute struct {
@@ -191,12 +217,22 @@ type Store interface {
 	Close() error
 	Migrate(ctx context.Context) error
 
-	// Admin users
+	// Admin users & audit logs
 	HasAdminUser(ctx context.Context) (bool, error)
+	GetAdminByID(ctx context.Context, id int64) (*AdminUser, error)
 	GetAdminByUsername(ctx context.Context, username string) (*AdminUser, error)
+	ListAdmins(ctx context.Context, search string) ([]AdminUser, error)
+	CreateAdmin(ctx context.Context, username, passwordHash, role string) (*AdminUser, error)
+	BootstrapFirstAdmin(ctx context.Context, username, passwordHash, role, settingKey, settingValue string) (*AdminUser, error)
+	DisableAdmin(ctx context.Context, id int64, actorUsername string) (*AdminUser, error)
+	EnableAdmin(ctx context.Context, id int64) (*AdminUser, error)
+	ResetAdminPassword(ctx context.Context, id int64, passwordHash string) (*AdminUser, error)
+	RecordAdminLogin(ctx context.Context, id int64) error
 	EnsureAdminUser(ctx context.Context, username, passwordHash string) error
 	UpsertAdminUser(ctx context.Context, username, passwordHash string) error
 	UpdateAdminPassword(ctx context.Context, username, passwordHash string) error
+	InsertAdminAuditLog(ctx context.Context, entry *AdminAuditLog) error
+	ListAdminAuditLogs(ctx context.Context, search string, limit int) ([]AdminAuditLog, error)
 
 	// VPN/RADIUS Users (supports active, disabled, archived + reactivation)
 	CreateUser(ctx context.Context, u *User) (*User, error)
@@ -225,7 +261,9 @@ type Store interface {
 	FindActiveSessions(ctx context.Context, acctSessionID, username, framedIP string) ([]Session, error)
 	CountActiveSessionsByUser(ctx context.Context, username string) (int, error)
 	ListSessions(ctx context.Context, filter SessionFilter) ([]Session, error)
+	DeleteSessionByAcctID(ctx context.Context, acctSessionID string) error
 	DeleteSessionByClientID(ctx context.Context, clientID string) error
+	CleanupAbandonedSessions(ctx context.Context, maxAge time.Duration) (int64, error)
 
 	// Auth Challenges (Access-Challenge opaque State for OpenVPN CRV1 code mode)
 	CreateAuthChallenge(ctx context.Context, ch *AuthChallenge) error
@@ -250,4 +288,31 @@ type Store interface {
 
 	// Dashboard Stats
 	GetDashboardStats(ctx context.Context) (*DashboardStats, error)
+}
+
+// IsPreConnectStatus reports whether status represents an authorized handshake that has not yet completed client-connect.
+func IsPreConnectStatus(status string) bool {
+	return status == SessionStatusConnecting || status == SessionStatusAuthenticating
+}
+
+// pickUnambiguousAdmin selects an administrator from case-insensitive matches.
+// Exact case-sensitive match always wins (preserving legacy "Sam" vs "sam" coexistence).
+// A single non-exact match is allowed for convenience on single-admin installs.
+// Multiple non-exact matches return ErrNotFound to prevent silent collisions.
+func pickUnambiguousAdmin(matches []AdminUser, requested string) (*AdminUser, error) {
+	req := strings.TrimSpace(requested)
+	if req == "" || len(matches) == 0 {
+		return nil, ErrNotFound
+	}
+	for _, a := range matches {
+		if a.Username == req {
+			cp := cloneAdmin(a)
+			return &cp, nil
+		}
+	}
+	if len(matches) == 1 {
+		cp := cloneAdmin(matches[0])
+		return &cp, nil
+	}
+	return nil, ErrNotFound
 }

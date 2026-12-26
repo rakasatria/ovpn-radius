@@ -2,99 +2,162 @@
 <div id="overview-panel">
   <div class="page-header">
     <div>
-      <h2>Dashboard Overview</h2>
-      <div class="page-sub">Live OpenVPN 2.x tunnels, RADIUS MFA posture, Post-Quantum PKI, and recent audit activity.</div>
+      <h2>Overview</h2>
+      <div class="page-sub">Updated {{fmtTime .RefreshedAt}} · Live OpenVPN 2.x connections, authentication outcomes, and service readiness.</div>
     </div>
     <div class="actions">
-      <button class="btn btn-outline btn-sm" hx-get="/ui/overview" hx-target="#overview-panel" hx-swap="outerHTML">
-        <svg class="icon icon-sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-        Refresh
-      </button>
+      <button type="button" class="btn btn-outline btn-sm" hx-get="/ui/overview" hx-target="#overview-panel" hx-swap="outerHTML" data-pending-text="Refreshing…">Refresh</button>
     </div>
   </div>
 
-  <div class="badges-row">
-    <span class="badge {{if .Config.Radius.Enabled}}badge-green{{end}}"><span class="badge-dot"></span>RADIUS Client: {{if .Config.Radius.Enabled}}{{.Config.Radius.Authentication.Server}} ({{.Config.Radius.MFAMode}}){{else}}OFF{{end}}</span>
-    <span class="badge {{if .Config.Radius.Disconnect.Enabled}}badge-blue{{end}}"><span class="badge-dot"></span>RFC 5176 DAS: {{if .Config.Radius.Disconnect.Enabled}}UDP {{.Config.Radius.Disconnect.ListenAddr}}{{else}}OFF{{end}}</span>
-    <span class="badge {{if .Config.LDAP.Enabled}}badge-green{{end}}"><span class="badge-dot"></span>LDAP ({{.Config.LDAP.DirectoryType}}): {{if .Config.LDAP.Enabled}}ON{{else}}OFF{{end}}</span>
-    <span class="badge {{if .PKI.PQCSupported}}badge-purple{{else}}badge-amber{{end}}"><span class="badge-dot"></span>PQC OpenSSL: {{if .PKI.PQCSupported}}ML-DSA / ML-KEM READY{{else}}{{.PKI.OpenSSLVersion}}{{end}}</span>
-    <span class="badge">Policy: {{if eq .Config.AuthPolicy "radius_only"}}RADIUS Only{{else}}{{join .Config.AuthOrder " → "}}{{end}}</span>
-  </div>
+  {{if .Message}}<div class="alert alert-ok" role="status">{{.Message}}</div>{{end}}
+  {{if .Error}}<div class="alert alert-error" role="alert">{{.Error}}</div>{{end}}
+  {{if .LoadError}}<div class="alert alert-error" role="alert">{{.LoadError}}</div>{{end}}
 
+  {{if .SetupJustCompleted}}
+  <div class="alert alert-ok" role="status">
+    <div>
+      <strong>Initial setup completed.</strong> You are signed in as the first portal administrator. Next, add backup administrators or provision VPN users.
+    </div>
+    <div class="actions">
+      <a class="btn btn-sm btn-primary" href="/ui/admins" hx-get="/ui/admins" hx-target="#page-content" hx-push-url="true">Manage Admin Accounts</a>
+      <a class="btn btn-sm btn-outline" href="/ui/users" hx-get="/ui/users" hx-target="#page-content" hx-push-url="true">Add VPN Users</a>
+    </div>
+  </div>
+  {{end}}
+
+  <!-- Prioritized Operations Metrics (clear, unambiguous labels; Unknown on store failure) -->
   <div class="stats-grid">
     <div class="stat-card">
       <div class="stat-top">
-        <span class="stat-label">Active VPN Sessions</span>
-        <svg class="icon stat-icon" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+        <span class="stat-label">Live Connections</span>
+        <svg class="icon stat-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
       </div>
-      <div class="stat-value">{{.Stats.ActiveSessions}}</div>
-      <div class="stat-sub">Live OpenVPN 2.x tunnels</div>
+      <div class="stat-value">{{if .StatsUnavailable}}Unknown{{else}}{{.Stats.ActiveSessions}}{{end}}</div>
+      <div class="stat-sub">{{if .StatsUnavailable}}Metrics unavailable{{else}}Total traffic {{fmtBytes (add64 .Stats.TotalInputOctets .Stats.TotalOutputOctets)}}{{end}}</div>
     </div>
 
     <div class="stat-card">
       <div class="stat-top">
-        <span class="stat-label">Active Users</span>
-        <svg class="icon stat-icon" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>
+        <span class="stat-label">Auth Accepts (24h)</span>
+        <svg class="icon stat-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
       </div>
-      <div class="stat-value">{{.Stats.EnabledUsers}}</div>
-      <div class="stat-sub">{{.Stats.DisabledUsers}} disabled · {{.Stats.ArchivedUsers}} archived</div>
+      <div class="stat-value">{{if .StatsUnavailable}}Unknown{{else}}{{.Stats.AuthAccept24h}}{{end}}</div>
+      <div class="stat-sub">{{if .StatsUnavailable}}Metrics unavailable{{else}}Verified Access-Accept decisions{{end}}</div>
     </div>
 
     <div class="stat-card">
       <div class="stat-top">
-        <span class="stat-label">Active Certificates</span>
-        <svg class="icon stat-icon" viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/></svg>
+        <span class="stat-label">Auth Denials (24h)</span>
+        <svg class="icon stat-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
       </div>
-      <div class="stat-value">{{.Stats.ActiveCerts}}</div>
-      <div class="stat-sub">{{.Stats.PQCCerts}} PQC (ML-DSA / SLH-DSA)</div>
+      <div class="stat-value">{{if .StatsUnavailable}}Unknown{{else}}{{.Stats.AuthReject24h}}{{end}}</div>
+      <div class="stat-sub">{{if .StatsUnavailable}}Metrics unavailable{{else}}Rejected, expired, or blocked attempts{{end}}</div>
     </div>
 
     <div class="stat-card">
       <div class="stat-top">
-        <span class="stat-label">Auth Events (24h)</span>
-        <svg class="icon stat-icon" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span class="stat-label">Active VPN Users</span>
+        <svg class="icon stat-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>
       </div>
-      <div class="stat-value">{{.Stats.AuthAccept24h}} / {{.Stats.AuthReject24h}}</div>
-      <div class="stat-sub">Access-Accept / Access-Reject</div>
-    </div>
-
-    <div class="stat-card">
-      <div class="stat-top">
-        <span class="stat-label">Total Tunnel Traffic</span>
-        <svg class="icon stat-icon" viewBox="0 0 24 24"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
-      </div>
-      <div class="stat-value">{{fmtBytes (add64 .Stats.TotalInputOctets .Stats.TotalOutputOctets)}}</div>
-      <div class="stat-sub">↓ {{fmtBytes .Stats.TotalInputOctets}} · ↑ {{fmtBytes .Stats.TotalOutputOctets}}</div>
+      <div class="stat-value">{{if .StatsUnavailable}}Unknown{{else}}{{.Stats.EnabledUsers}}{{end}}</div>
+      <div class="stat-sub">{{if .StatsUnavailable}}Metrics unavailable{{else}}{{.Stats.DisabledUsers}} disabled · {{.Stats.ArchivedUsers}} archived{{end}}</div>
     </div>
   </div>
 
+  <!-- Actionable Service Health vs Configuration -->
+  <div class="grid-2 mb">
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h3>Service Health</h3>
+          <div class="card-desc">Actual runtime readiness for core dependencies</div>
+        </div>
+      </div>
+      <div class="kv-list">
+        {{range .Readiness}}
+        <div class="kv-row">
+          <div>
+            <div style="font-weight:500">{{.Name}}</div>
+            <div class="muted" style="font-size:12px">{{.Detail}}</div>
+          </div>
+          <span class="badge {{if eq .Tone "green"}}badge-green{{else if eq .Tone "amber"}}badge-amber{{else if eq .Tone "red"}}badge-red{{else}}badge-neutral{{end}}">{{.Status}}</span>
+        </div>
+        {{end}}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h3>Active Configuration</h3>
+          <div class="card-desc">Configured authentication and identity posture</div>
+        </div>
+        <a class="btn btn-sm btn-outline" href="/ui/setup" hx-get="/ui/setup" hx-target="#page-content" hx-push-url="true">Edit Setup</a>
+      </div>
+      <div class="kv-list">
+        <div class="kv-row">
+          <span class="kv-k">Authentication Policy</span>
+          <strong>{{if eq .Config.AuthPolicy "radius_only"}}RADIUS only (no fallback){{else}}Chain: {{join .Config.AuthOrder " → "}}{{end}}</strong>
+        </div>
+        <div class="kv-row">
+          <span class="kv-k">MFA Experience</span>
+          <span>{{if eq .Config.Radius.MFAMode "code"}}Verification code (CRV1){{else}}Approve on phone ({{.Config.Radius.AuthTimeoutSeconds}}s){{end}}</span>
+        </div>
+        <div class="kv-row">
+          <span class="kv-k">RFC 5176 Disconnect Listener</span>
+          {{if .Config.Radius.Disconnect.Enabled}}
+            <span class="badge badge-green">Enabled · UDP {{.Config.Radius.Disconnect.ListenAddr}}</span>
+          {{else}}
+            <span class="badge badge-neutral">Disabled</span>
+          {{end}}
+        </div>
+        <div class="kv-row">
+          <span class="kv-k">Portal Administrators</span>
+          <a href="/ui/admins" hx-get="/ui/admins" hx-target="#page-content" hx-push-url="true">{{if .AdminsUnavailable}}Unknown{{else}}{{.ActiveAdmins}} active account(s){{end}} →</a>
+        </div>
+        <div class="kv-row">
+          <span class="kv-k">Issued Certificates</span>
+          <a href="/ui/pki" hx-get="/ui/pki" hx-target="#page-content" hx-push-url="true">{{if .StatsUnavailable}}Unknown{{else}}{{.Stats.ActiveCerts}} active ({{.Stats.PQCCerts}} PQC){{end}} →</a>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Live Sessions & Recent Events -->
   <div class="grid-2">
     <div class="card">
       <div class="card-head">
         <div>
-          <h3>Active VPN Sessions</h3>
-          <div class="card-desc">Live connected clients with instant RFC 5176 Disconnect-Request</div>
+          <h3>Live VPN Sessions</h3>
+          <div class="card-desc">Active tunnels ready for confirmed RFC 5176 disconnect</div>
         </div>
-        <a class="btn btn-sm btn-outline" href="/ui/sessions" hx-get="/ui/sessions" hx-target="#page-content" hx-push-url="true">Manage All</a>
+        <a class="btn btn-sm btn-outline" href="/ui/sessions" hx-get="/ui/sessions" hx-target="#page-content" hx-push-url="true">All Sessions</a>
       </div>
-      <div class="table-wrap">
+      <div class="table-wrap table-cards">
         <table class="table">
           <thead><tr><th>User</th><th>VPN IP</th><th>Client IP</th><th>Action</th></tr></thead>
           <tbody>
+            {{if .SessionsUnavailable}}
+            <tr><td colspan="4" class="muted">Unable to load live VPN sessions (store error).</td></tr>
+            {{else}}
             {{range .ActiveSessions}}
             <tr>
-              <td><strong>{{.Username}}</strong></td>
-              <td><span class="mono-pill">{{if .FramedIP}}{{.FramedIP}}{{else}}-{{end}}</span></td>
-              <td class="mono muted">{{if .CallingStationID}}{{.CallingStationID}}{{else}}-{{end}}</td>
-              <td>
-                <button class="btn btn-sm btn-danger"
+              <td class="mobile-primary" data-label="User"><strong>{{.Username}}</strong></td>
+              <td data-label="VPN IP"><span class="mono-pill">{{if .FramedIP}}{{.FramedIP}}{{else}}-{{end}}</span></td>
+              <td data-label="Client IP" class="mono muted">{{if .CallingStationID}}{{.CallingStationID}}{{else}}-{{end}}</td>
+              <td data-label="Action">
+                <button type="button" class="btn btn-sm btn-danger"
                   hx-post="/ui/sessions/disconnect"
                   hx-vals='{{toJSON "acct_session_id" .AcctSessionID "username" .Username "framed_ip" .FramedIP "from" "overview"}}'
-                  hx-target="#overview-panel" hx-swap="outerHTML">Disconnect</button>
+                  hx-confirm="Disconnect live VPN tunnel for '{{.Username}}' ({{if .FramedIP}}{{.FramedIP}}{{else}}active session{{end}})?"
+                  hx-target="#overview-panel" hx-swap="outerHTML"
+                  data-pending-text="Disconnecting…">Disconnect</button>
               </td>
             </tr>
             {{else}}
-            <tr><td colspan="4" class="muted">No active VPN sessions.</td></tr>
+            <tr><td colspan="4" class="muted">No active VPN tunnels right now.</td></tr>
+            {{end}}
             {{end}}
           </tbody>
         </table>
@@ -104,24 +167,28 @@
     <div class="card">
       <div class="card-head">
         <div>
-          <h3>Recent Authentication Logs</h3>
-          <div class="card-desc">Safe audit stream (zero passwords or secrets stored)</div>
+          <h3>Recent Authentication Events</h3>
+          <div class="card-desc">Safe audit trail with zero stored secrets</div>
         </div>
-        <a class="btn btn-sm btn-outline" href="/ui/logs" hx-get="/ui/logs" hx-target="#page-content" hx-push-url="true">View All</a>
+        <a class="btn btn-sm btn-outline" href="/ui/logs" hx-get="/ui/logs" hx-target="#page-content" hx-push-url="true">View Logs</a>
       </div>
-      <div class="table-wrap">
+      <div class="table-wrap table-cards">
         <table class="table">
-          <thead><tr><th>User</th><th>Source</th><th>Reply</th><th>Time</th></tr></thead>
+          <thead><tr><th>User</th><th>Source</th><th>Result</th><th>Time</th></tr></thead>
           <tbody>
+            {{if .LogsUnavailable}}
+            <tr><td colspan="4" class="muted">Unable to load authentication events (store error).</td></tr>
+            {{else}}
             {{range .RecentLogs}}
             <tr>
-              <td><strong>{{.Username}}</strong></td>
-              <td><span class="badge">{{.AuthSource}}</span></td>
-              <td><span class="badge {{if eq .Reply "Access-Accept"}}badge-green{{else}}badge-red{{end}}"><span class="badge-dot"></span>{{.Reply}}</span></td>
-              <td class="muted">{{fmtTime .CreatedAt}}</td>
+              <td class="mobile-primary" data-label="User"><strong>{{.Username}}</strong></td>
+              <td data-label="Source"><span class="badge badge-neutral">{{.AuthSource}}</span></td>
+              <td data-label="Result"><span class="badge {{if eq .Reply "Access-Accept"}}badge-green{{else}}badge-red{{end}}">{{if eq .Reply "Access-Accept"}}Accepted{{else}}Denied{{end}}</span></td>
+              <td data-label="Time" class="muted">{{fmtTime .CreatedAt}}</td>
             </tr>
             {{else}}
-            <tr><td colspan="4" class="muted">No auth logs recorded yet.</td></tr>
+            <tr><td colspan="4" class="muted">No authentication events recorded yet.</td></tr>
+            {{end}}
             {{end}}
           </tbody>
         </table>

@@ -314,23 +314,32 @@ func (c *Config) Clone() *Config {
 	return &cp
 }
 
+// MarshalEncryptedConfig clones cfg, applies defaults, encrypts all secrets with MASTER_KEY AAD, and returns JSON.
+func MarshalEncryptedConfig(box *secretbox.Box, cfg *Config) (string, error) {
+	cp := cfg.Clone()
+	ApplyDefaults(cp)
+	if box != nil {
+		if err := encryptConfigSecrets(cp, box); err != nil {
+			return "", err
+		}
+	}
+	raw, err := json.Marshal(cp)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
 // SaveToStore encrypts all secrets in cfg using box (MASTER_KEY) with context AAD and persists to PostgreSQL app_settings.
 func SaveToStore(ctx context.Context, st SettingsStore, box *secretbox.Box, cfg *Config) error {
 	if st == nil {
 		return errors.New("settings store is nil")
 	}
-	cp := cfg.Clone()
-	ApplyDefaults(cp)
-	if box != nil {
-		if err := encryptConfigSecrets(cp, box); err != nil {
-			return err
-		}
-	}
-	raw, err := json.Marshal(cp)
+	raw, err := MarshalEncryptedConfig(box, cfg)
 	if err != nil {
 		return err
 	}
-	return st.SetSetting(ctx, SettingKeyRuntime, string(raw))
+	return st.SetSetting(ctx, SettingKeyRuntime, raw)
 }
 
 func encryptConfigSecrets(cfg *Config, box *secretbox.Box) error {

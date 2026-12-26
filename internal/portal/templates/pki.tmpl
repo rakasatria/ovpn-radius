@@ -20,9 +20,9 @@
       <div class="card-head"><h3>OpenSSL PQC Engine</h3></div>
       <div class="kv-list">
         <div class="kv-row"><span class="kv-k">OpenSSL Version</span><span class="mono">{{.Caps.OpenSSLVersion}}</span></div>
-        <div class="kv-row"><span class="kv-k">ML-DSA (FIPS 204)</span><span class="badge {{if .Caps.MLDSASupported}}badge-purple{{else}}badge-amber{{end}}">{{if .Caps.MLDSASupported}}Supported{{else}}Unavailable{{end}}</span></div>
-        <div class="kv-row"><span class="kv-k">SLH-DSA (FIPS 205)</span><span class="badge {{if .Caps.SLHDSASupported}}badge-purple{{end}}">{{if .Caps.SLHDSASupported}}Supported{{else}}Unavailable{{end}}</span></div>
-        <div class="kv-row"><span class="kv-k">ML-KEM (FIPS 203)</span><span class="badge {{if .Caps.MLKEMSupported}}badge-purple{{end}}">{{if .Caps.MLKEMSupported}}Supported{{else}}Unavailable{{end}}</span></div>
+        <div class="kv-row"><span class="kv-k">ML-DSA (FIPS 204)</span><span class="badge {{if .Caps.MLDSASupported}}badge-green{{else}}badge-amber{{end}}">{{if .Caps.MLDSASupported}}Supported{{else}}Unavailable{{end}}</span></div>
+        <div class="kv-row"><span class="kv-k">SLH-DSA (FIPS 205)</span><span class="badge {{if .Caps.SLHDSASupported}}badge-green{{else}}badge-neutral{{end}}">{{if .Caps.SLHDSASupported}}Supported{{else}}Unavailable{{end}}</span></div>
+        <div class="kv-row"><span class="kv-k">ML-KEM (FIPS 203)</span><span class="badge {{if .Caps.MLKEMSupported}}badge-green{{else}}badge-neutral{{end}}">{{if .Caps.MLKEMSupported}}Supported{{else}}Unavailable{{end}}</span></div>
         <div class="kv-row"><span class="kv-k">OpenVPN TLS 1.3 Groups</span><span class="mono">{{.Config.OpenVPN.TLSGroups}}</span></div>
         <div class="kv-row"><span class="kv-k">Data Ciphers</span><span class="mono">{{.Config.OpenVPN.DataCiphers}}</span></div>
       </div>
@@ -33,7 +33,7 @@
       {{if .CA}}
       <div class="kv-list mb">
         <div class="kv-row"><span class="kv-k">CA Name</span><strong>{{.CA.Name}}</strong></div>
-        <div class="kv-row"><span class="kv-k">Algorithm</span><span class="badge badge-purple">{{.CA.Algorithm}}</span></div>
+        <div class="kv-row"><span class="kv-k">Algorithm</span><span class="badge badge-blue">{{.CA.Algorithm}}</span></div>
         <div class="kv-row"><span class="kv-k">Subject</span><span class="mono">{{.CA.Subject}}</span></div>
         <div class="kv-row"><span class="kv-k">Serial</span><span class="mono">{{shortID .CA.Serial 18}}</span></div>
         <div class="kv-row"><span class="kv-k">Valid Until</span><span>{{fmtTime .CA.ValidTo}}</span></div>
@@ -41,7 +41,7 @@
       {{else}}
       <div class="alert alert-info">No Root CA initialized yet. Initialize a Post-Quantum ML-DSA-65 CA below.</div>
       {{end}}
-      <details {{if not .CA}}open{{end}}>
+      <details class="card-details" {{if not .CA}}open{{end}}>
         <summary>{{if .CA}}Rotate / Re-initialize Root CA{{else}}Initialize PQC Root CA{{end}}</summary>
         <form class="form-grid mt" hx-post="/ui/pki/init-ca" hx-target="#pki-panel" hx-swap="outerHTML">
           <label>CA Common Name <input type="text" name="common_name" value="OpenVPN PQC Root CA" required></label>
@@ -65,7 +65,7 @@
   </div>
 
   <div class="card mb">
-    <details>
+    <details class="card-details">
       <summary>+ Issue New PQC Server or Client Certificate</summary>
       <form class="form-grid mt" hx-post="/ui/pki/certs" hx-target="#pki-panel" hx-swap="outerHTML">
         <label>Certificate Type
@@ -114,7 +114,7 @@
           <tr>
             <td><strong>{{.CommonName}}</strong></td>
             <td><span class="badge">{{.CertType}}</span></td>
-            <td><span class="badge {{if isPQC .Algorithm}}badge-purple{{end}}">{{.Algorithm}}</span></td>
+            <td><span class="badge {{if isPQC .Algorithm}}badge-blue{{else}}badge-neutral{{end}}">{{.Algorithm}}</span></td>
             <td class="mono">{{shortID .Serial 12}}</td>
             <td class="muted">{{fmtTime .ValidTo}}</td>
             <td><span class="badge {{if eq .Status "active"}}badge-green{{else}}badge-red{{end}}"><span class="badge-dot"></span>{{.Status}}</span></td>

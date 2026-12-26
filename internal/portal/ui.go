@@ -45,6 +45,59 @@ func parseTemplates() *template.Template {
 			}
 			return t.UTC().Format("2006-01-02 15:04 UTC")
 		},
+		"fmtTimeOr": func(t *time.Time, fallback string) string {
+			if t == nil || t.IsZero() {
+				return fallback
+			}
+			return t.UTC().Format("2006-01-02 15:04 UTC")
+		},
+		"fmtDuration": func(sec int) string {
+			if sec <= 0 {
+				return "No limit"
+			}
+			h := sec / 3600
+			m := (sec % 3600) / 60
+			s := sec % 60
+			switch {
+			case h > 0 && m > 0:
+				return fmt.Sprintf("%dh %dm", h, m)
+			case h > 0:
+				return fmt.Sprintf("%dh", h)
+			case m > 0 && s > 0:
+				return fmt.Sprintf("%dm %ds", m, s)
+			case m > 0:
+				return fmt.Sprintf("%dm", m)
+			default:
+				return fmt.Sprintf("%ds", s)
+			}
+		},
+		"fmtDuration64": func(sec int64) string {
+			if sec <= 0 {
+				return "0s"
+			}
+			h := sec / 3600
+			m := (sec % 3600) / 60
+			s := sec % 60
+			switch {
+			case h > 0 && m > 0:
+				return fmt.Sprintf("%dh %dm", h, m)
+			case h > 0:
+				return fmt.Sprintf("%dh", h)
+			case m > 0:
+				return fmt.Sprintf("%dm %ds", m, s)
+			default:
+				return fmt.Sprintf("%ds", s)
+			}
+		},
+		"eqFold": func(a, b string) bool {
+			return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+		},
+		"fieldErr": func(m map[string]string, k string) string {
+			if m == nil {
+				return ""
+			}
+			return m[k]
+		},
 		// UTF-8 rune-safe truncation (never splits multi-byte runes)
 		"shortID": func(s string, n int) string {
 			runes := []rune(s)

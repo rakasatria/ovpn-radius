@@ -14,6 +14,9 @@ ExecStart=/usr/local/bin/ovpn-radius serve
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=65535
+# Size RLIMIT_NPROC & TasksMax for Go runtime + concurrent operations (keep separate UID from OpenVPN!)
+LimitNPROC=128
+TasksMax=128
 
 # Hardening
 NoNewPrivileges=true
@@ -35,7 +38,7 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 CapabilityBoundingSet=
-ReadWritePaths=/etc/openvpn/pki
+ReadWritePaths=/etc/openvpn/pki /run/openvpn
 
 [Install]
 WantedBy=multi-user.target

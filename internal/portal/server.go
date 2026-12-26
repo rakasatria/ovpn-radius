@@ -285,6 +285,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /ui/nas/{id}", s.requireUIAuth(s.handleUIDeleteNAS))
 
 	mux.HandleFunc("GET /ui/logs", s.requireUIAuth(s.handleUILogs))
+	mux.HandleFunc("GET /ui/admins", s.requireUIAuth(s.handleUIAdmins))
+	mux.HandleFunc("POST /ui/admins", s.requireUIAuth(s.handleUICreateAdmin))
+	mux.HandleFunc("POST /ui/admins/{id}/password", s.requireUIAuth(s.handleUIResetAdminPassword))
+	mux.HandleFunc("POST /ui/admins/{id}/disable", s.requireUIAuth(s.handleUIDisableAdmin))
+	mux.HandleFunc("POST /ui/admins/{id}/enable", s.requireUIAuth(s.handleUIEnableAdmin))
 	mux.HandleFunc("GET /ui/setup", s.requireUIAuth(s.handleUISetup))
 	mux.HandleFunc("POST /ui/setup", s.requireUIAuth(s.handleUISaveSetup))
 
@@ -295,6 +300,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/stats", s.requireAPIAuth(s.handleAPIStats))
 	mux.HandleFunc("GET /api/setup", s.requireAPIAuth(s.handleAPIGetSetup))
 	mux.HandleFunc("PUT /api/setup", s.requireAPIAuth(s.handleAPISaveSetup))
+
+	mux.HandleFunc("GET /api/admins", s.requireAPIAuth(s.handleAPIListAdmins))
+	mux.HandleFunc("POST /api/admins", s.requireAPIAuth(s.handleAPICreateAdmin))
+	mux.HandleFunc("POST /api/admins/{id}/password", s.requireAPIAuth(s.handleAPIResetAdminPassword))
+	mux.HandleFunc("POST /api/admins/{id}/disable", s.requireAPIAuth(s.handleAPIDisableAdmin))
+	mux.HandleFunc("POST /api/admins/{id}/enable", s.requireAPIAuth(s.handleAPIEnableAdmin))
+	mux.HandleFunc("GET /api/admin-audit-logs", s.requireAPIAuth(s.handleAPIListAdminAuditLogs))
 
 	mux.HandleFunc("GET /api/users", s.requireAPIAuth(s.handleAPIListUsers))
 	mux.HandleFunc("POST /api/users", s.requireAPIAuth(s.handleAPICreateUser))
@@ -331,16 +343,22 @@ func (s *Server) Handler() http.Handler {
 type ctxAdminUserKey struct{}
 
 type sessionClaims struct {
-	U   string `json:"u"`   // admin username
-	Exp int64  `json:"exp"` // expiration unix timestamp
-	Ver int64  `json:"ver"` // admin UpdatedAt unix nano (revokes token on password change!)
+	ID  int64  `json:"id,omitempty"` // canonical admin user ID (prevents legacy Sam/sam ambiguity)
+	U   string `json:"u"`            // admin username
+	Exp int64  `json:"exp"`          // expiration unix timestamp
+	Ver int64  `json:"ver"`          // monotonic admin.SessionVersion (invalidated immediately on disable, re-enable, or password reset)
 }
 
 func (s *Server) signToken(admin *store.AdminUser, exp int64) string {
+	ver := admin.SessionVersion
+	if ver <= 0 {
+		ver = 1
+	}
 	claimsBytes, _ := json.Marshal(sessionClaims{
+		ID:  admin.ID,
 		U:   admin.Username,
 		Exp: exp,
-		Ver: admin.UpdatedAt.UnixNano(),
+		Ver: ver,
 	})
 	payloadB64 := base64.RawURLEncoding.EncodeToString(claimsBytes)
 	mac := hmac.New(sha256.New, s.sessionSecret)
@@ -368,9 +386,27 @@ func (s *Server) verifyToken(ctx context.Context, token string) (string, bool) {
 	if err := json.Unmarshal(claimsBytes, &claims); err != nil || claims.U == "" || time.Now().Unix() > claims.Exp {
 		return "", false
 	}
-	// Verify admin still exists and password has not been rotated since cookie issuance
-	admin, err := s.store.GetAdminByUsername(ctx, claims.U)
-	if err != nil || admin.UpdatedAt.UnixNano() != claims.Ver {
+	// Verify admin still exists, is active, and session version has not been invalidated
+	var admin *store.AdminUser
+	if claims.ID > 0 {
+		admin, err = s.store.GetAdminByID(ctx, claims.ID)
+		if err != nil || admin.Username != claims.U {
+			return "", false
+		}
+	} else {
+		admin, err = s.store.GetAdminByUsername(ctx, claims.U)
+		if err != nil {
+			return "", false
+		}
+	}
+	if admin.Status != "" && admin.Status != store.AdminStatusActive {
+		return "", false
+	}
+	ver := admin.SessionVersion
+	if ver <= 0 {
+		ver = 1
+	}
+	if ver != claims.Ver {
 		return "", false
 	}
 	return admin.Username, true
@@ -413,9 +449,17 @@ func (s *Server) currentAdmin(r *http.Request) (string, bool) {
 	return s.verifyToken(r.Context(), cookie.Value)
 }
 
-func (s *Server) isFirstRun(ctx context.Context) bool {
+func (s *Server) checkFirstRun(ctx context.Context) (bool, error) {
 	hasAdmin, err := s.store.HasAdminUser(ctx)
-	return err == nil && !hasAdmin
+	if err != nil {
+		return false, err
+	}
+	return !hasAdmin, nil
+}
+
+func (s *Server) isFirstRun(ctx context.Context) bool {
+	first, err := s.checkFirstRun(ctx)
+	return err == nil && first
 }
 
 func (s *Server) requireUIAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -482,16 +526,30 @@ func (s *Server) renderPage(w http.ResponseWriter, r *http.Request, page, title 
 	s.renderTemplateBuf(w, "layout.tmpl", layoutData)
 }
 
-func (s *Server) verifyAdminCredentials(ctx context.Context, username, password string) (*store.AdminUser, bool) {
-	admin, err := s.store.GetAdminByUsername(ctx, strings.TrimSpace(username))
+func (s *Server) verifyAdminCredentials(ctx context.Context, w http.ResponseWriter, r *http.Request, username, password string) (*store.AdminUser, bool) {
+	trimmed := strings.TrimSpace(username)
+	safeActor := trimmed
+	if !reAdminUsername.MatchString(trimmed) {
+		// Never store or log malformed input (e.g. a password accidentally pasted into the username field).
+		safeActor = "[invalid-username]"
+	}
+	admin, err := s.store.GetAdminByUsername(ctx, trimmed)
 	if err != nil {
 		// Constant-time timing guard: always run bcrypt even when username does not exist
 		_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password))
+		_ = s.auditAdminAction(ctx, w, r, safeActor, "admin.login", safeActor, "denied", "invalid credentials")
 		return nil, false
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(admin.PasswordHash), []byte(password)); err != nil {
+		_ = s.auditAdminAction(ctx, w, r, admin.Username, "admin.login", admin.Username, "denied", "invalid credentials")
 		return nil, false
 	}
+	if admin.Status != "" && admin.Status != store.AdminStatusActive {
+		_ = s.auditAdminAction(ctx, w, r, admin.Username, "admin.login", admin.Username, "denied", "account disabled")
+		return nil, false
+	}
+	_ = s.store.RecordAdminLogin(ctx, admin.ID)
+	_ = s.auditAdminAction(ctx, w, r, admin.Username, "admin.login", admin.Username, "success", "signed in")
 	return admin, true
 }
 
@@ -518,7 +576,14 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/setup", http.StatusSeeOther)
 		return
 	}
-	s.renderTemplateBuf(w, "login.tmpl", map[string]any{"Username": "admin"})
+	msg := ""
+	if r.URL.Query().Get("setup") == "complete" {
+		msg = "Initial setup is complete. Sign in with the administrator account you created."
+	}
+	s.renderTemplateBuf(w, "login.tmpl", map[string]any{
+		"Username": "",
+		"Message":  msg,
+	})
 }
 
 func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
@@ -531,12 +596,12 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	username := strings.TrimSpace(r.FormValue("username"))
 	password := r.FormValue("password")
 
-	admin, ok := s.verifyAdminCredentials(r.Context(), username, password)
+	admin, ok := s.verifyAdminCredentials(r.Context(), w, r, username, password)
 	if !ok {
 		w.WriteHeader(http.StatusUnauthorized)
 		s.renderTemplateBuf(w, "login.tmpl", map[string]any{
 			"Username": username,
-			"Error":    "Invalid admin username or password",
+			"Error":    "Invalid administrator credentials or account disabled.",
 		})
 		return
 	}
@@ -549,30 +614,46 @@ func (s *Server) handleLogoutSubmit(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
-func (s *Server) buildSetupData(firstRun bool, adminUser, msg, errMsg string) map[string]any {
-	cfg := s.getConfig()
-	if adminUser == "" {
-		adminUser = "admin"
+func (s *Server) buildSetupData(ctx context.Context, firstRun bool, draftCfg *config.Config, adminUser string, activeStep int, fieldErrs map[string]string, msg, errMsg string) map[string]any {
+	cfg := draftCfg
+	if cfg == nil {
+		cfg = s.getConfig()
 	}
+	if activeStep < 1 || activeStep > 4 {
+		activeStep = 1
+	}
+	curCfg := s.getConfig()
 	return map[string]any{
 		"FirstRun":      firstRun,
 		"AdminUsername": adminUser,
+		"ActiveStep":    activeStep,
+		"FieldErrors":   fieldErrs,
+		"Readiness":     s.computeReadiness(ctx),
 		"Config":        cfg,
-		"HasAuthSecret": cfg.Radius.Authentication.Secret != "",
-		"HasAcctSecret": cfg.Radius.Accounting.Secret != "",
-		"HasDASSecret":  cfg.Radius.Disconnect.Secret != "",
-		"HasMgmtPass":   cfg.OpenVPN.ManagementPassword != "",
+		"HasAuthSecret": curCfg.Radius.Authentication.Secret != "",
+		"HasAcctSecret": curCfg.Radius.Accounting.Secret != "",
+		"HasDASSecret":  curCfg.Radius.Disconnect.Secret != "",
+		"HasMgmtPass":   curCfg.OpenVPN.ManagementPassword != "",
 		"Message":       msg,
 		"Error":         errMsg,
 	}
 }
 
 func (s *Server) handleFirstRunSetupPage(w http.ResponseWriter, r *http.Request) {
-	if !s.isFirstRun(r.Context()) {
-		http.Redirect(w, r, "/ui/setup", http.StatusSeeOther)
+	firstRun, dbErr := s.checkFirstRun(r.Context())
+	if dbErr != nil {
+		http.Error(w, "Database unavailable; unable to check setup state.", http.StatusServiceUnavailable)
 		return
 	}
-	s.renderTemplateBuf(w, "setup_standalone.tmpl", s.buildSetupData(true, "admin", "", ""))
+	if !firstRun {
+		if _, ok := s.currentAdmin(r); ok {
+			http.Redirect(w, r, "/ui/setup", http.StatusSeeOther)
+			return
+		}
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	s.renderTemplateBuf(w, "setup_standalone.tmpl", s.buildSetupData(r.Context(), true, nil, "", 1, nil, "", ""))
 }
 
 func (s *Server) handleFirstRunSetupSubmit(w http.ResponseWriter, r *http.Request) {
@@ -584,74 +665,89 @@ func (s *Server) handleFirstRunSetupSubmit(w http.ResponseWriter, r *http.Reques
 	s.setupMu.Lock()
 	defer s.setupMu.Unlock()
 
-	if !s.isFirstRun(r.Context()) {
+	firstRun, dbErr := s.checkFirstRun(r.Context())
+	if dbErr != nil {
+		http.Error(w, "Database unavailable; unable to check setup state.", http.StatusServiceUnavailable)
+		return
+	}
+	if !firstRun {
 		http.Error(w, "Setup already completed; please sign in.", http.StatusForbidden)
 		return
 	}
-	admin, err := s.processSetupForm(r, true)
+	admin, draftCfg, draftUser, activeStep, fieldErrs, err := s.processSetupForm(r, true)
 	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		data := s.buildSetupData(r.Context(), true, draftCfg, draftUser, activeStep, fieldErrs, "", err.Error())
 		if r.Header.Get("HX-Request") == "true" {
-			s.renderTemplateBuf(w, "setup.tmpl", s.buildSetupData(true, "admin", "", err.Error()))
+			s.renderTemplateBuf(w, "setup.tmpl", data)
 		} else {
-			s.renderTemplateBuf(w, "setup_standalone.tmpl", s.buildSetupData(true, "admin", "", err.Error()))
+			s.renderTemplateBuf(w, "setup_standalone.tmpl", data)
 		}
 		return
 	}
+	_ = s.auditAdminAction(r.Context(), w, r, admin.Username, "admin.bootstrap", admin.Username, "success", "initial setup completed")
 	s.setSessionCookie(w, r, admin)
 	if r.Header.Get("HX-Request") == "true" {
-		w.Header().Set("HX-Redirect", "/ui/overview")
+		w.Header().Set("HX-Redirect", "/ui/overview?setup=complete")
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	http.Redirect(w, r, "/ui/overview", http.StatusSeeOther)
+	http.Redirect(w, r, "/ui/overview?setup=complete", http.StatusSeeOther)
 }
 
 func (s *Server) handleUISetup(w http.ResponseWriter, r *http.Request) {
 	adminUser, _ := r.Context().Value(ctxAdminUserKey{}).(string)
-	s.renderPage(w, r, "setup", "System Setup", s.buildSetupData(false, adminUser, "", ""))
+	s.renderPage(w, r, "setup", "System Setup", s.buildSetupData(r.Context(), false, nil, adminUser, 1, nil, "", ""))
 }
 
 func (s *Server) handleUISaveSetup(w http.ResponseWriter, r *http.Request) {
 	adminUser, _ := r.Context().Value(ctxAdminUserKey{}).(string)
-	admin, err := s.processSetupForm(r, false)
+	_, draftCfg, _, activeStep, fieldErrs, err := s.processSetupForm(r, false)
 	if err != nil {
-		s.renderPage(w, r, "setup", "System Setup", s.buildSetupData(false, adminUser, "", err.Error()))
+		w.WriteHeader(http.StatusBadRequest)
+		s.renderPage(w, r, "setup", "System Setup", s.buildSetupData(r.Context(), false, draftCfg, adminUser, activeStep, fieldErrs, "", err.Error()))
 		return
 	}
-	// Re-issue cookie if admin password was updated so current admin stays logged in while old cookies are invalidated
-	if admin != nil {
-		s.setSessionCookie(w, r, admin)
-		adminUser = admin.Username
-	}
-	s.renderPage(w, r, "setup", "System Setup", s.buildSetupData(false, adminUser, "All settings saved to PostgreSQL (secrets encrypted with MASTER_KEY) and hot-reloaded!", ""))
+	s.renderPage(w, r, "setup", "System Setup", s.buildSetupData(r.Context(), false, nil, adminUser, 1, nil, "System settings saved to PostgreSQL (secrets encrypted with AES-256-GCM) and hot-reloaded. Administrator accounts were not modified.", ""))
 }
 
-func (s *Server) processSetupForm(r *http.Request, firstRun bool) (*store.AdminUser, error) {
+func (s *Server) processSetupForm(r *http.Request, firstRun bool) (*store.AdminUser, *config.Config, string, int, map[string]string, error) {
 	_ = r.ParseForm()
-	adminUser := strings.TrimSpace(r.FormValue("admin_username"))
-	if adminUser == "" {
-		adminUser = "admin"
-	}
-	if !reAdminUsername.MatchString(adminUser) {
-		return nil, errors.New("admin username must be 1-64 alphanumeric/._- characters")
-	}
-	adminPass := r.FormValue("admin_password")
-	if firstRun && len(adminPass) < 8 {
-		return nil, errors.New("admin password must be at least 8 characters")
-	}
-	if adminPass != "" {
-		if len(adminPass) < 8 {
-			return nil, errors.New("admin password must be at least 8 characters")
+	fieldErrs := map[string]string{}
+	firstErrStep := 0
+	recordErr := func(step int, field, msg string) {
+		fieldErrs[field] = msg
+		if firstErrStep == 0 || step < firstErrStep {
+			firstErrStep = step
 		}
-		if len(adminPass) > 72 {
-			return nil, errors.New("admin password cannot exceed 72 bytes")
+	}
+
+	var adminUser, adminPass string
+	if firstRun {
+		adminUser = strings.TrimSpace(r.FormValue("admin_username"))
+		if adminUser == "" {
+			recordErr(1, "admin_username", "Enter a portal administrator username.")
+		} else if !reAdminUsername.MatchString(adminUser) {
+			recordErr(1, "admin_username", "Use 1–64 letters, numbers, dots, underscores, or hyphens.")
+		}
+		adminPass = r.FormValue("admin_password")
+		adminConfirm := r.FormValue("admin_password_confirm")
+		if pwErr, cfErr := validateAdminPasswordPair(adminPass, adminConfirm); pwErr != "" || cfErr != "" {
+			if pwErr != "" {
+				recordErr(1, "admin_password", pwErr)
+			}
+			if cfErr != "" {
+				recordErr(1, "admin_password_confirm", cfErr)
+			}
 		}
 	}
 
 	cur := s.getConfig()
 	next := cur.Clone()
 	next.SetupCompleted = true
-	next.LogLevel = strings.TrimSpace(r.FormValue("log_level"))
+	if ll := strings.TrimSpace(r.FormValue("log_level")); ll != "" {
+		next.LogLevel = ll
+	}
 
 	if ap := strings.TrimSpace(r.FormValue("auth_policy")); ap == "radius_only" || ap == "chain" {
 		next.AuthPolicy = ap
@@ -672,8 +768,13 @@ func (s *Server) processSetupForm(r *http.Request, firstRun bool) (*store.AdminU
 
 	nasID := strings.TrimSpace(r.FormValue("nas_identifier"))
 	nasIP := strings.TrimSpace(r.FormValue("nas_ip"))
-	if nasIP != "" && net.ParseIP(nasIP) == nil {
-		return nil, errors.New("NAS-IP-Address must be a valid IP address")
+	if nasID == "" {
+		recordErr(2, "nas_identifier", "Enter a NAS identifier.")
+	}
+	if nasIP == "" {
+		recordErr(2, "nas_ip", "Enter the OpenVPN server IP address.")
+	} else if net.ParseIP(nasIP) == nil {
+		recordErr(2, "nas_ip", "NAS-IP-Address must be a valid IPv4 or IPv6 address.")
 	}
 	next.ServerInfo.Identifier = nasID
 	next.ServerInfo.IpAddress = nasIP
@@ -683,8 +784,12 @@ func (s *Server) processSetupForm(r *http.Request, firstRun bool) (*store.AdminU
 	if mm := strings.TrimSpace(r.FormValue("radius_mfa_mode")); mm == "phone_wait" || mm == "code" {
 		next.Radius.MFAMode = mm
 	}
-	if at, err := strconv.Atoi(strings.TrimSpace(r.FormValue("radius_auth_timeout"))); err == nil && at >= 5 && at <= 180 {
-		next.Radius.AuthTimeoutSeconds = at
+	if rawTimeout := strings.TrimSpace(r.FormValue("radius_auth_timeout")); rawTimeout != "" {
+		if at, err := strconv.Atoi(rawTimeout); err != nil || at < 5 || at > 180 {
+			recordErr(2, "radius_auth_timeout", "Timeout must be between 5 and 180 seconds.")
+		} else {
+			next.Radius.AuthTimeoutSeconds = at
+		}
 	}
 
 	// Secret carry-over guard: only carry over secret when destination server has NOT changed!
@@ -736,9 +841,10 @@ func (s *Server) processSetupForm(r *http.Request, firstRun bool) (*store.AdminU
 	}
 	if rh := strings.TrimSpace(r.FormValue("ovpn_remote_host")); rh != "" {
 		if strings.ContainsAny(rh, " \r\n\t\"'") {
-			return nil, errors.New("invalid OpenVPN remote host")
+			recordErr(3, "ovpn_remote_host", "Remote host cannot contain whitespace or quotes.")
+		} else {
+			next.OpenVPN.RemoteHost = rh
 		}
-		next.OpenVPN.RemoteHost = rh
 	}
 	if p, err := strconv.Atoi(strings.TrimSpace(r.FormValue("ovpn_remote_port"))); err == nil && p >= 1 && p <= 65535 {
 		next.OpenVPN.RemotePort = p
@@ -748,64 +854,164 @@ func (s *Server) processSetupForm(r *http.Request, firstRun bool) (*store.AdminU
 	}
 	if tg := strings.TrimSpace(r.FormValue("ovpn_tls_groups")); tg != "" {
 		if strings.ContainsAny(tg, " \r\n\t\"'") {
-			return nil, errors.New("invalid TLS groups")
+			recordErr(3, "ovpn_tls_groups", "TLS groups cannot contain whitespace or quotes.")
+		} else {
+			next.OpenVPN.TLSGroups = tg
 		}
-		next.OpenVPN.TLSGroups = tg
 	}
 	if dc := strings.TrimSpace(r.FormValue("ovpn_data_ciphers")); dc != "" {
 		if strings.ContainsAny(dc, " \r\n\t\"'") {
-			return nil, errors.New("invalid data ciphers")
+			recordErr(3, "ovpn_data_ciphers", "Data ciphers cannot contain whitespace or quotes.")
+		} else {
+			next.OpenVPN.DataCiphers = dc
 		}
-		next.OpenVPN.DataCiphers = dc
 	}
 
-	next.PKI.DefaultAlgorithm = strings.TrimSpace(r.FormValue("pki_algorithm"))
+	if alg := strings.TrimSpace(r.FormValue("pki_algorithm")); alg != "" {
+		next.PKI.DefaultAlgorithm = alg
+	}
 	if org := strings.TrimSpace(r.FormValue("pki_org")); org != "" {
 		next.PKI.Organization = org
 	}
 
+	redactedDraft := func() *config.Config {
+		rc := next.RedactedCopy()
+		return &rc
+	}
+
+	if len(fieldErrs) > 0 {
+		// Return redacted draft config so non-secret edits are preserved and secrets are NEVER echoed
+		return nil, redactedDraft(), adminUser, firstErrStep, fieldErrs, errors.New("Please correct the highlighted fields and try again.")
+	}
+
+	// Server-side wizard step gate: never persist first-run wizard submissions before explicit Step 4 review!
+	// Direct API/programmatic POSTs that omit wizard_mode=1 remain supported.
+	if firstRun && strings.TrimSpace(r.FormValue("wizard_mode")) == "1" {
+		if strings.TrimSpace(r.FormValue("wizard_step")) != "4" || strings.TrimSpace(r.FormValue("wizard_confirmed")) != "1" {
+			return nil, redactedDraft(), adminUser, 4, nil, errors.New("Review your settings on Step 4, re-enter your administrator password, and click Complete setup & sign in.")
+		}
+	}
+
+	// Lock immutable system paths before persistence
+	next.PKI.OpenSSLPath = "openssl"
+	next.PKI.ExportDir = cur.PKI.ExportDir
+	next.LogFile = cur.LogFile
+	next.Database = cur.Database
 	config.ApplyDefaults(next)
 
-	// Persist config FIRST before creating admin (prevents partial-failure lockout on first-run setup!)
-	if err := s.applyUpdatedConfig(r.Context(), next); err != nil {
-		return nil, err
-	}
-
-	var updatedAdmin *store.AdminUser
-	if adminPass != "" {
+	// ONLY first-run bootstrap creates the initial portal admin — atomically with runtime settings!
+	// If either step fails, neither admin nor SetupCompleted is committed, and in-memory state stays untouched.
+	if firstRun {
 		hash, err := bcrypt.GenerateFromPassword([]byte(adminPass), bcrypt.DefaultCost)
 		if err != nil {
-			return nil, err
+			return nil, redactedDraft(), adminUser, 1, nil, err
 		}
-		if err := s.store.UpsertAdminUser(r.Context(), adminUser, string(hash)); err != nil {
-			return nil, err
+		rawCfg, err := config.MarshalEncryptedConfig(s.box, next)
+		if err != nil {
+			return nil, redactedDraft(), adminUser, 4, nil, err
 		}
-		updatedAdmin, _ = s.store.GetAdminByUsername(r.Context(), adminUser)
+		created, err := s.store.BootstrapFirstAdmin(r.Context(), adminUser, string(hash), "admin", config.SettingKeyRuntime, rawCfg)
+		if err != nil {
+			if errors.Is(err, store.ErrDuplicate) {
+				return nil, redactedDraft(), adminUser, 1, map[string]string{"admin_username": "Administrator account already exists."}, errors.New("Setup already completed; existing administrator accounts were preserved.")
+			}
+			return nil, redactedDraft(), adminUser, 4, nil, fmt.Errorf("failed to persist initial setup: %w", err)
+		}
+		cloned := next.Clone()
+		s.mu.Lock()
+		s.cfg = cloned
+		s.radClient = radiusclient.NewClient(cloned.Radius, cloned.ServerInfo)
+		s.pkiMgr = pki.NewManager(cloned.PKI, cloned.OpenVPN, s.store)
+		cb := s.onConfigChanged
+		s.mu.Unlock()
+		if cb != nil {
+			cb(cloned.Clone())
+		}
+		return created, nil, adminUser, 4, nil, nil
 	}
-	return updatedAdmin, nil
+
+	// General authenticated config saves NEVER create or modify admin accounts.
+	if err := s.applyUpdatedConfig(r.Context(), next); err != nil {
+		return nil, redactedDraft(), adminUser, 4, nil, err
+	}
+	return nil, nil, "", 1, nil, nil
 }
 
 // --- HTMX UI Handlers ---
 
-func (s *Server) handleUIOverview(w http.ResponseWriter, r *http.Request) {
+func (s *Server) renderOverview(w http.ResponseWriter, r *http.Request, msg, errMsg string) {
 	ctx := r.Context()
-	stats, _ := s.store.GetDashboardStats(ctx)
-	if stats == nil {
+	var loadErrs []string
+
+	stats, statsErr := s.store.GetDashboardStats(ctx)
+	statsUnavailable := statsErr != nil
+	if statsErr != nil {
+		log.Errorf("portal: overview stats query failed: %v", statsErr)
+		loadErrs = append(loadErrs, "metrics")
+		stats = &store.DashboardStats{}
+	} else if stats == nil {
 		stats = &store.DashboardStats{}
 	}
-	sessions, _ := s.store.ListSessions(ctx, store.SessionFilter{Status: store.SessionStatusActive, Limit: 8})
-	logs, _ := s.store.ListAuthLogs(ctx, "", 8)
+
+	sessions, sessionsErr := s.store.ListSessions(ctx, store.SessionFilter{Status: store.SessionStatusActive, Limit: 8})
+	sessionsUnavailable := sessionsErr != nil
+	if sessionsErr != nil {
+		log.Errorf("portal: overview active sessions query failed: %v", sessionsErr)
+		loadErrs = append(loadErrs, "live sessions")
+	}
+
+	logs, logsErr := s.store.ListAuthLogs(ctx, "", 8)
+	logsUnavailable := logsErr != nil
+	if logsErr != nil {
+		log.Errorf("portal: overview auth logs query failed: %v", logsErr)
+		loadErrs = append(loadErrs, "authentication events")
+	}
+
+	admins, adminsErr := s.store.ListAdmins(ctx, "")
+	adminsUnavailable := adminsErr != nil
+	activeAdmins := 0
+	if adminsErr != nil {
+		log.Errorf("portal: overview admins query failed: %v", adminsErr)
+		loadErrs = append(loadErrs, "administrator count")
+	} else {
+		for _, a := range admins {
+			if a.Status == "" || a.Status == store.AdminStatusActive {
+				activeAdmins++
+			}
+		}
+	}
+
+	loadError := ""
+	if len(loadErrs) > 0 {
+		loadError = "Unable to load " + strings.Join(loadErrs, ", ") + " from the store. Values shown as Unknown are unavailable, not zero."
+	}
+
 	var pkiCaps pki.Capabilities
 	if pm := s.getPKIManager(); pm != nil {
 		pkiCaps = pm.DetectCapabilities(ctx)
 	}
 	s.renderPage(w, r, "overview", "Overview", map[string]any{
-		"Config":         s.getConfig(),
-		"Stats":          stats,
-		"PKI":            pkiCaps,
-		"ActiveSessions": sessions,
-		"RecentLogs":     logs,
+		"Config":              s.getConfig(),
+		"Stats":               stats,
+		"StatsUnavailable":    statsUnavailable,
+		"SessionsUnavailable": sessionsUnavailable,
+		"LogsUnavailable":     logsUnavailable,
+		"AdminsUnavailable":   adminsUnavailable,
+		"LoadError":           loadError,
+		"Message":             msg,
+		"Error":               errMsg,
+		"PKI":                 pkiCaps,
+		"Readiness":           s.computeReadiness(ctx),
+		"ActiveAdmins":        activeAdmins,
+		"ActiveSessions":      sessions,
+		"RecentLogs":          logs,
+		"RefreshedAt":         time.Now().UTC(),
+		"SetupJustCompleted":  r.URL.Query().Get("setup") == "complete",
 	})
+}
+
+func (s *Server) handleUIOverview(w http.ResponseWriter, r *http.Request) {
+	s.renderOverview(w, r, "", "")
 }
 
 func sanitizeStatusFilter(sf string) string {
@@ -819,8 +1025,10 @@ func sanitizeStatusFilter(sf string) string {
 
 func sanitizeSessionFilter(sf string) string {
 	switch strings.ToLower(strings.TrimSpace(sf)) {
-	case "active", "stopped", "authenticating", "":
+	case "active", "stopped", "connecting", "":
 		return strings.ToLower(strings.TrimSpace(sf))
+	case "authenticating":
+		return store.SessionStatusConnecting
 	default:
 		return "active"
 	}
@@ -832,13 +1040,18 @@ func (s *Server) renderUsersPanel(w http.ResponseWriter, r *http.Request, status
 	if err != nil && errMsg == "" {
 		errMsg = "Failed to load users"
 	}
-	s.renderPage(w, r, "users", "Users", map[string]any{
+	data := map[string]any{
 		"Users":        users,
 		"StatusFilter": sf,
 		"Query":        q,
 		"Message":      msg,
 		"Error":        errMsg,
-	})
+	}
+	if r.URL.Query().Get("partial") == "results" || r.Header.Get("HX-Target") == "users-results" {
+		s.renderTemplateBuf(w, "users_results.tmpl", data)
+		return
+	}
+	s.renderPage(w, r, "users", "Users", data)
 }
 
 func (s *Server) handleUIUsers(w http.ResponseWriter, r *http.Request) {
@@ -905,13 +1118,14 @@ func (s *Server) handleUICreateUser(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) renderUserDetailPanel(w http.ResponseWriter, r *http.Request, id int64, msg, errMsg string) {
 	ctx := r.Context()
+	_, _ = s.store.CleanupAbandonedSessions(ctx, store.DefaultConnectingSessionTTL)
 	u, err := s.store.GetUserByID(ctx, id)
 	if err != nil {
 		s.renderUsersPanel(w, r, "non_archived", "", "", "User not found")
 		return
 	}
 	allSessions, _ := s.store.ListSessions(ctx, store.SessionFilter{Username: u.Username, Limit: 100})
-	var activeSessions, history []store.Session
+	var activeSessions, connectingSessions, history []store.Session
 	var totalIn, totalOut int64
 	for _, sess := range allSessions {
 		if !strings.EqualFold(sess.Username, u.Username) {
@@ -920,8 +1134,10 @@ func (s *Server) renderUserDetailPanel(w http.ResponseWriter, r *http.Request, i
 		totalIn += sess.InputOctets
 		totalOut += sess.OutputOctets
 		history = append(history, sess)
-		if sess.Status == store.SessionStatusActive || sess.Status == store.SessionStatusAuthenticating {
+		if sess.Status == store.SessionStatusActive {
 			activeSessions = append(activeSessions, sess)
+		} else if store.IsPreConnectStatus(sess.Status) {
+			connectingSessions = append(connectingSessions, sess)
 		}
 	}
 	allCerts, _ := s.store.ListCertificates(ctx, store.CertTypeClient, u.Username)
@@ -939,9 +1155,10 @@ func (s *Server) renderUserDetailPanel(w http.ResponseWriter, r *http.Request, i
 		}
 	}
 	s.renderPage(w, r, "user_detail", "Client: "+u.Username, map[string]any{
-		"User":           u,
-		"ActiveSessions": activeSessions,
-		"History":        history,
+		"User":               u,
+		"ActiveSessions":     activeSessions,
+		"ConnectingSessions": connectingSessions,
+		"History":            history,
 		"Certs":          userCerts,
 		"AuthLogs":       userLogs,
 		"TotalIn":        totalIn,
@@ -1069,18 +1286,33 @@ func (s *Server) handleUIDisableUser(w http.ResponseWriter, r *http.Request) {
 		s.renderUsersPanel(w, r, sf, "", "", "Invalid user ID")
 		return
 	}
+	existing, gerr := s.store.GetUserByID(r.Context(), id)
+	if gerr != nil {
+		s.renderUsersPanel(w, r, sf, "", "", "User not found")
+		return
+	}
+	activeBefore, activeErr := s.store.CountActiveSessionsByUser(r.Context(), existing.Username)
 	u, err := s.store.SetUserStatus(r.Context(), id, store.UserStatusDisabled)
 	if err != nil {
 		s.renderUsersPanel(w, r, sf, "", "", "User not found")
 		return
 	}
 	res := s.disconnectTargets(r.Context(), radiusclient.DisconnectRequest{Username: u.Username}, 0)
-	msg := fmt.Sprintf("VPN disabled for '%s' (%s).", u.Username, summarizeDisconnect(res))
+	confirmed, allNotFound, anyFailure, summary := evaluateDisconnectOutcome(res)
+	var msg, errMsg string
+	switch {
+	case confirmed:
+		msg = fmt.Sprintf("VPN disabled for '%s' and live tunnel closure confirmed (%s).", u.Username, summary)
+	case activeErr == nil && activeBefore == 0 && allNotFound && !anyFailure:
+		msg = fmt.Sprintf("VPN disabled for '%s' (no active tunnels).", u.Username)
+	default:
+		errMsg = fmt.Sprintf("VPN disabled for '%s' in database, but live tunnel disconnect was not confirmed → %s", u.Username, summary)
+	}
 	if r.URL.Query().Get("from") == "detail" {
-		s.renderUserDetailPanel(w, r, id, msg, "")
+		s.renderUserDetailPanel(w, r, id, msg, errMsg)
 		return
 	}
-	s.renderUsersPanel(w, r, sf, "", msg, "")
+	s.renderUsersPanel(w, r, sf, "", msg, errMsg)
 }
 
 func (s *Server) handleUIArchiveUser(w http.ResponseWriter, r *http.Request) {
@@ -1090,18 +1322,33 @@ func (s *Server) handleUIArchiveUser(w http.ResponseWriter, r *http.Request) {
 		s.renderUsersPanel(w, r, sf, "", "", "Invalid user ID")
 		return
 	}
+	existing, gerr := s.store.GetUserByID(r.Context(), id)
+	if gerr != nil {
+		s.renderUsersPanel(w, r, sf, "", "", "User not found")
+		return
+	}
+	activeBefore, activeErr := s.store.CountActiveSessionsByUser(r.Context(), existing.Username)
 	u, err := s.store.SetUserStatus(r.Context(), id, store.UserStatusArchived)
 	if err != nil {
 		s.renderUsersPanel(w, r, sf, "", "", "User not found")
 		return
 	}
 	res := s.disconnectTargets(r.Context(), radiusclient.DisconnectRequest{Username: u.Username}, 0)
-	msg := fmt.Sprintf("User '%s' archived (%s). Click 'Make Active' anytime to restore.", u.Username, summarizeDisconnect(res))
+	confirmed, allNotFound, anyFailure, summary := evaluateDisconnectOutcome(res)
+	var msg, errMsg string
+	switch {
+	case confirmed:
+		msg = fmt.Sprintf("User '%s' archived and live tunnel closure confirmed (%s). Click 'Make active again' anytime to restore.", u.Username, summary)
+	case activeErr == nil && activeBefore == 0 && allNotFound && !anyFailure:
+		msg = fmt.Sprintf("User '%s' archived (no active tunnels). Click 'Make active again' anytime to restore.", u.Username)
+	default:
+		errMsg = fmt.Sprintf("User '%s' was archived in database, but live tunnel disconnect was not confirmed → %s", u.Username, summary)
+	}
 	if r.URL.Query().Get("from") == "detail" {
-		s.renderUserDetailPanel(w, r, id, msg, "")
+		s.renderUserDetailPanel(w, r, id, msg, errMsg)
 		return
 	}
-	s.renderUsersPanel(w, r, sf, "", msg, "")
+	s.renderUsersPanel(w, r, sf, "", msg, errMsg)
 }
 
 func (s *Server) handleUIActivateUser(w http.ResponseWriter, r *http.Request) {
@@ -1137,12 +1384,18 @@ func (s *Server) handleUIDisconnectUser(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	res := s.disconnectTargets(r.Context(), radiusclient.DisconnectRequest{Username: u.Username}, 0)
-	msg := fmt.Sprintf("RFC 5176 Disconnect for '%s' → %s", u.Username, summarizeDisconnect(res))
+	confirmed, _, _, summary := evaluateDisconnectOutcome(res)
+	var msg, errMsg string
+	if confirmed {
+		msg = fmt.Sprintf("Confirmed RFC 5176 tunnel disconnect for '%s' (%s).", u.Username, summary)
+	} else {
+		errMsg = fmt.Sprintf("Disconnect not confirmed for '%s' → %s", u.Username, summary)
+	}
 	if r.URL.Query().Get("from") == "detail" {
-		s.renderUserDetailPanel(w, r, id, msg, "")
+		s.renderUserDetailPanel(w, r, id, msg, errMsg)
 		return
 	}
-	s.renderUsersPanel(w, r, sf, "", msg, "")
+	s.renderUsersPanel(w, r, sf, "", msg, errMsg)
 }
 
 func (s *Server) handleUIDeleteUser(w http.ResponseWriter, r *http.Request) {
@@ -1168,6 +1421,31 @@ func (s *Server) handleUIDeleteUser(w http.ResponseWriter, r *http.Request) {
 	s.renderUsersPanel(w, r, sf, "", "Archived user permanently deleted.", "")
 }
 
+func evaluateDisconnectOutcome(res []radiusclient.DisconnectResponse) (confirmed bool, allNotFound bool, anyFailure bool, summary string) {
+	summary = summarizeDisconnect(res)
+	if len(res) == 0 {
+		return false, false, true, "no DAS targets configured"
+	}
+	ackCount := 0
+	notFoundCount := 0
+	hardFailCount := 0
+	for _, item := range res {
+		if item.Accepted {
+			ackCount++
+			continue
+		}
+		if item.ErrorCause == 503 {
+			notFoundCount++
+			continue
+		}
+		hardFailCount++
+	}
+	confirmed = ackCount > 0 && hardFailCount == 0
+	allNotFound = ackCount == 0 && hardFailCount == 0 && notFoundCount == len(res)
+	anyFailure = hardFailCount > 0
+	return confirmed, allNotFound, anyFailure, summary
+}
+
 func summarizeDisconnect(res []radiusclient.DisconnectResponse) string {
 	if len(res) == 0 {
 		return "no DAS targets"
@@ -1187,6 +1465,7 @@ func summarizeDisconnect(res []radiusclient.DisconnectResponse) string {
 
 func (s *Server) renderSessionsPanel(w http.ResponseWriter, r *http.Request, statusFilter, msg, errMsg, dmJSON string) {
 	sf := sanitizeSessionFilter(statusFilter)
+	_, _ = s.store.CleanupAbandonedSessions(r.Context(), store.DefaultConnectingSessionTTL)
 	sessions, err := s.store.ListSessions(r.Context(), store.SessionFilter{Status: sf, Limit: 200})
 	if err != nil && errMsg == "" {
 		errMsg = "Failed to load sessions"
@@ -1221,35 +1500,26 @@ func (s *Server) handleUIDisconnectSession(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	results := s.disconnectTargets(r.Context(), req, 0)
+	confirmed, _, _, summary := evaluateDisconnectOutcome(results)
 	if r.FormValue("from") == "overview" {
-		s.handleUIOverview(w, r)
+		if confirmed {
+			s.renderOverview(w, r, "Confirmed live tunnel disconnect → "+summary, "")
+		} else {
+			s.renderOverview(w, r, "", "Disconnect not confirmed → "+summary)
+		}
 		return
 	}
 	if r.FormValue("from") == "user_detail" {
 		uid, _ := strconv.ParseInt(r.FormValue("user_id"), 10, 64)
-		accepted := false
-		for _, res := range results {
-			if res.Accepted {
-				accepted = true
-				break
-			}
-		}
-		if accepted {
-			s.renderUserDetailPanel(w, r, uid, "Confirmed live tunnel disconnect → "+summarizeDisconnect(results), "")
+		if confirmed {
+			s.renderUserDetailPanel(w, r, uid, "Confirmed live tunnel disconnect → "+summary, "")
 		} else {
-			s.renderUserDetailPanel(w, r, uid, "", "Disconnect not confirmed → "+summarizeDisconnect(results))
+			s.renderUserDetailPanel(w, r, uid, "", "Disconnect not confirmed → "+summary)
 		}
 		return
 	}
 	raw, _ := json.MarshalIndent(results, "", "  ")
-	accepted := false
-	for _, res := range results {
-		if res.Accepted {
-			accepted = true
-			break
-		}
-	}
-	if accepted {
+	if confirmed {
 		s.renderSessionsPanel(w, r, sf, "RFC 5176 Disconnect-ACK received (live tunnel closure confirmed).", "", string(raw))
 	} else {
 		s.renderSessionsPanel(w, r, sf, "", "Disconnect-Request not confirmed (NAK/error — see details below).", string(raw))
@@ -1644,6 +1914,8 @@ auth SHA512
 
 # Single-Binary OpenVPN Hooks (reads ONLY DATABASE_URL & MASTER_KEY from /etc/openvpn/plugin/env)
 # Deferred auth exits 2 immediately so 60s phone_wait approvals never block other users
+# Run OpenVPN as User=openvpn (Group=ovpnradius) with LimitNPROC=128 & TasksMax=128 override!
+# Install deploy/systemd/openvpn-server-override.conf and deploy/systemd/ovpn-radius-tmpfiles.conf.
 script-security 2
 tmp-dir /run/openvpn/tmp
 hand-window %d
@@ -1764,7 +2036,7 @@ func (s *Server) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
-	admin, ok := s.verifyAdminCredentials(r.Context(), body.Username, body.Password)
+	admin, ok := s.verifyAdminCredentials(r.Context(), w, r, body.Username, body.Password)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
 		return
@@ -1780,7 +2052,11 @@ func (s *Server) handleAPILogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAPIMe(w http.ResponseWriter, r *http.Request) {
 	uname, _ := r.Context().Value(ctxAdminUserKey{}).(string)
-	writeJSON(w, http.StatusOK, map[string]string{"username": uname, "role": "admin"})
+	role := "admin"
+	if admin, err := s.store.GetAdminByUsername(r.Context(), uname); err == nil && admin != nil && admin.Role != "" {
+		role = admin.Role
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"username": uname, "role": role})
 }
 
 func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {

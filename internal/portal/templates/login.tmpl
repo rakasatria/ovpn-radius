@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Sign In · ovpn-radius</title>
   <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/htmx.min.js" defer></script>
 </head>
 <body>
   <div class="center-wrap">
@@ -14,26 +15,30 @@
           <svg class="icon icon-lg" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
         </span>
         <div>
-          <h1>ovpn-radius Portal</h1>
-          <p>OpenVPN 2.x · RADIUS RFC 5176 · LDAP/AD · PQC PKI</p>
+          <h1>ovpn-radius Console</h1>
+          <p>Portal administrator sign-in</p>
         </div>
       </div>
 
-      {{if .Error}}<div class="alert alert-error">{{.Error}}</div>{{end}}
+      {{if .Message}}<div class="alert alert-ok" role="status">{{.Message}}</div>{{end}}
+      {{if .Error}}<div class="alert alert-error" role="alert">{{.Error}}</div>{{end}}
 
       <form method="post" action="/login">
-        <label>Admin Username
-          <input type="text" name="username" value="{{.Username}}" required autocomplete="username" placeholder="admin">
+        <label>Administrator Username
+          <input type="text" name="username" value="{{.Username}}" required autocomplete="username" placeholder="Enter admin username">
         </label>
         <label>Password
-          <input type="password" name="password" required autocomplete="current-password" placeholder="••••••••••••">
+          <div class="pw-wrap">
+            <input id="login-password" type="password" name="password" required autocomplete="current-password" placeholder="Enter password">
+            <button type="button" class="pw-toggle" data-toggle-password="login-password" aria-pressed="false" aria-label="Show password">Show</button>
+          </div>
         </label>
-        <button type="submit" class="btn btn-primary btn-full">Sign in to Portal</button>
+        <button type="submit" class="btn btn-primary btn-full">Sign in</button>
       </form>
 
-      <div class="mt" style="display:flex;justify-content:center">
-        <span class="badge"><span class="badge-dot"></span>Encrypted in PostgreSQL · AES-256-GCM</span>
-      </div>
+      <p class="field-hint mt" style="text-align:center">
+        Portal administrator accounts are separate from VPN user credentials.
+      </p>
     </div>
   </div>
 </body>

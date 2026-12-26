@@ -379,31 +379,52 @@ func (s *DASServer) handleDisconnectRequest(w radius.ResponseWriter, r *radius.R
 			s.sendResponse(w, resp)
 			return
 		}
+		verifyErr := openvpn.ConfirmClientClosed(ctx, killer, openvpn.ClientTarget{
+			Username:       username,
+			VirtualAddress: framedIP,
+		}, 3, 35*time.Millisecond)
+		if verifyErr != nil {
+			log.Warnf("rfc5176-das: failed to confirm live tunnel closure for user=%q ip=%q: %v", username, framedIP, verifyErr)
+			resp := r.Response(radius.CodeDisconnectNAK)
+			_ = rfc3576.ErrorCause_Set(resp, rfc3576.ErrorCause_Value_SessionContextNotRemovable)
+			_ = rfc2865.ReplyMessage_SetString(resp, "Failed to confirm live tunnel closure")
+			s.sendResponse(w, resp)
+			return
+		}
 		resp := r.Response(radius.CodeDisconnectACK)
 		_ = rfc2865.ReplyMessage_SetString(resp, fmt.Sprintf("Confirmed closure of %d live tunnel(s)", n))
 		s.sendResponse(w, resp)
 		return
 	}
 
-	// Disconnect each matched session and ONLY ACK if live tunnel closure is confirmed!
+	// Disconnect each matched session and ONLY ACK if live tunnel closure is positively confirmed!
 	confirmedClosed := 0
+	unconfirmedFailures := 0
 	var lastErr error
 	for _, sess := range sessions {
 		n, err := killer.DisconnectClient(ctx, sess.OpenVPNCID, sess.Username, sess.ClientID, sess.FramedIP)
-		if err != nil || n == 0 {
-			if err != nil {
-				lastErr = err
-				log.Warnf("rfc5176-das: live tunnel kill failed for session %s (%s): %v", sess.AcctSessionID, sess.Username, err)
-			} else {
-				log.Warnf("rfc5176-das: no live tunnel matched session %s (%s)", sess.AcctSessionID, sess.Username)
-			}
+		if err != nil {
+			lastErr = err
+			unconfirmedFailures++
+			log.Warnf("rfc5176-das: live tunnel kill failed for session %s (%s): %v", sess.AcctSessionID, sess.Username, err)
+			continue
+		}
+		if n == 0 {
+			log.Warnf("rfc5176-das: no live tunnel matched session %s (%s)", sess.AcctSessionID, sess.Username)
 			continue
 		}
 
-		// Confirm live tunnel is actually gone from OpenVPN status 2
-		if stillAlive, checkErr := s.isTunnelStillAlive(ctx, killer, sess); checkErr == nil && stillAlive {
-			lastErr = fmt.Errorf("tunnel for session %s remained active after kill", sess.AcctSessionID)
-			log.Warnf("rfc5176-das: %v", lastErr)
+		// Require positive evidence of closure from OpenVPN status 2 before ACK, StopSession, or Accounting-Stop!
+		verifyErr := openvpn.ConfirmClientClosed(ctx, killer, openvpn.ClientTarget{
+			ClientID:       sess.OpenVPNCID,
+			RealAddress:    sess.ClientID,
+			VirtualAddress: sess.FramedIP,
+			Username:       sess.Username,
+		}, 3, 35*time.Millisecond)
+		if verifyErr != nil {
+			lastErr = verifyErr
+			unconfirmedFailures++
+			log.Warnf("rfc5176-das: closure unconfirmed for session %s (%s): %v", sess.AcctSessionID, sess.Username, verifyErr)
 			continue
 		}
 
@@ -439,9 +460,9 @@ func (s *DASServer) handleDisconnectRequest(w radius.ResponseWriter, r *radius.R
 		}
 	}
 
-	if confirmedClosed == 0 {
+	if unconfirmedFailures > 0 || confirmedClosed == 0 {
 		resp := r.Response(radius.CodeDisconnectNAK)
-		if lastErr != nil {
+		if lastErr != nil || unconfirmedFailures > 0 {
 			_ = rfc3576.ErrorCause_Set(resp, rfc3576.ErrorCause_Value_SessionContextNotRemovable)
 			_ = rfc2865.ReplyMessage_SetString(resp, "Failed to confirm live tunnel closure")
 		} else {
@@ -455,25 +476,6 @@ func (s *DASServer) handleDisconnectRequest(w radius.ResponseWriter, r *radius.R
 	resp := r.Response(radius.CodeDisconnectACK)
 	_ = rfc2865.ReplyMessage_SetString(resp, fmt.Sprintf("Confirmed closure of %d live session(s)", confirmedClosed))
 	s.sendResponse(w, resp)
-}
-
-func (s *DASServer) isTunnelStillAlive(ctx context.Context, killer openvpn.Killer, sess store.Session) (bool, error) {
-	clients, err := killer.ListClients(ctx)
-	if err != nil {
-		return false, err
-	}
-	for _, cl := range clients {
-		if sess.OpenVPNCID != "" && cl.ClientID == sess.OpenVPNCID {
-			return true, nil
-		}
-		if sess.ClientID != "" && cl.RealAddress == sess.ClientID {
-			return true, nil
-		}
-		if sess.FramedIP != "" && cl.VirtualAddress == sess.FramedIP && cl.Username == sess.Username {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 func (s *DASServer) sendResponse(w radius.ResponseWriter, resp *radius.Packet) {

@@ -151,16 +151,20 @@ func TestPhoneWaitRadiusOnlyDeferredAndSessionTimeoutEnforcement(t *testing.T) {
 		t.Fatalf("expected unexpected Access-Challenge to be denied in phone_wait mode, got %+v", dec)
 	}
 
-	// 4. Deferred auth_pending_file & auth_control_file (no OTP/OK prompt in phone_wait!)
+	// 4. Deferred auth_pending_file (MUST stay empty for silent phone_wait!) & auth_control_file
 	pendingFile := filepath.Join(tmpDir, "auth_pending")
 	controlFile := filepath.Join(tmpDir, "auth_control")
 	reasonFile := filepath.Join(tmpDir, "auth_failed_reason")
-	if err := WriteDeferredPending(pendingFile, 65); err != nil {
-		t.Fatal(err)
+	_ = os.WriteFile(pendingFile, nil, 0600) // OpenVPN pre-creates empty 0-byte files
+	_ = os.WriteFile(controlFile, nil, 0600)
+	_ = os.WriteFile(reasonFile, nil, 0600)
+	t.Setenv("auth_pending_file", pendingFile)
+	// Blank pending method MUST be rejected per OpenVPN 2.7.10 ssl_verify.c
+	if err := WriteAuthPendingSSO(pendingFile, 65, "", "", "crtext,openurl"); err == nil {
+		t.Fatalf("expected blank auth_pending method to be rejected")
 	}
-	pb, _ := os.ReadFile(pendingFile)
-	if string(pb) != "65\n\n\n" {
-		t.Fatalf("expected silent 65s pending file with no OTP/OK prompt, got %q", string(pb))
+	if pb, _ := os.ReadFile(pendingFile); len(pb) != 0 {
+		t.Fatalf("expected auth_pending_file to remain empty (0 bytes), got %q", string(pb))
 	}
 
 	credAlice := filepath.Join(tmpDir, "cred-alice")
@@ -440,5 +444,574 @@ func TestPhoneWaitNonBlockingConcurrencyDenialMatrixAccountingCorrelationAndNoSe
 		if strings.Contains(al.Reason, secretAlice) || strings.Contains(al.Reason, secretBob) {
 			t.Fatalf("SECRET LEAKED IN AUTH_LOGS: %+v", al)
 		}
+	}
+}
+
+type flakyPluginMgmt struct {
+	mu           sync.Mutex
+	clients      []openvpn.ClientInfo
+	leaveAlive   bool
+	listCalls    int
+	failListAt   int // if >0, return error when listCalls >= failListAt
+	kicked       []string
+}
+
+func (f *flakyPluginMgmt) DisconnectClient(_ context.Context, cid, username, realAddr, framedIP string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var kept []openvpn.ClientInfo
+	killed := 0
+	for _, cl := range f.clients {
+		if (cid != "" && cl.ClientID == cid) || (realAddr != "" && cl.RealAddress == realAddr) {
+			f.kicked = append(f.kicked, cl.Username)
+			killed++
+			if f.leaveAlive {
+				kept = append(kept, cl)
+			}
+			continue
+		}
+		kept = append(kept, cl)
+	}
+	f.clients = kept
+	return killed, nil
+}
+
+func (f *flakyPluginMgmt) ListClients(_ context.Context) ([]openvpn.ClientInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listCalls++
+	if f.failListAt > 0 && f.listCalls >= f.failListAt {
+		return nil, errors.New("management read error")
+	}
+	cp := make([]openvpn.ClientInfo, len(f.clients))
+	copy(cp, f.clients)
+	return cp, nil
+}
+
+func TestSessionTimeoutRequiresPositiveClosureEvidence(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	cfg := config.DefaultConfig()
+	cfg.Radius.Enabled = true
+	cfg.Radius.AuthenticationOnly = false
+
+	rad := &stubRadius{}
+	_, _ = st.StartSession(ctx, &store.Session{
+		AcctSessionID: "sess-exp", OpenVPNCID: "31", ClientID: "198.51.100.31:50001",
+		Username: "alice", FramedIP: "10.8.0.31", SessionTimeout: 10,
+	})
+	_, _ = st.StartSession(ctx, &store.Session{
+		AcctSessionID: "sess-ok", OpenVPNCID: "32", ClientID: "198.51.100.32:50002",
+		Username: "carol", FramedIP: "10.8.0.32", SessionTimeout: 3600,
+	})
+
+	// Case 1: DisconnectClient returns 1, but alice REMAINS listed in ListClients -> MUST stay active, ZERO Stop!
+	mgmt := &flakyPluginMgmt{
+		leaveAlive: true,
+		clients: []openvpn.ClientInfo{
+			{ClientID: "31", Username: "alice", CommonName: "alice", RealAddress: "198.51.100.31:50001", VirtualAddress: "10.8.0.31", ConnectedSince: time.Now().Add(-30 * time.Second)},
+			{ClientID: "32", Username: "carol", CommonName: "carol", RealAddress: "198.51.100.32:50002", VirtualAddress: "10.8.0.32", ConnectedSince: time.Now().Add(-5 * time.Second)},
+		},
+	}
+	p := New(cfg, st, rad, nil, mgmt)
+	if err := p.SyncInterimSessions(ctx); err != nil {
+		t.Fatalf("SyncInterimSessions: %v", err)
+	}
+	if s, _ := st.GetSessionByAcctID(ctx, "sess-exp"); s.Status != store.SessionStatusActive {
+		t.Fatalf("expired session MUST remain active when tunnel stays listed, got %s", s.Status)
+	}
+	for _, a := range rad.accts {
+		if a.Username == "alice" && a.Status == radiusclient.AcctStatusStop {
+			t.Fatalf("MUST NOT send Accounting-Stop while alice remains listed: %+v", a)
+		}
+	}
+
+	// Case 2: DisconnectClient removes alice, but ListClients FAILS during confirmation -> MUST stay active, ZERO Stop!
+	mgmt2 := &flakyPluginMgmt{
+		failListAt: 2, // first ListClients succeeds to inspect active sessions; confirmation ListClients fails
+		clients: []openvpn.ClientInfo{
+			{ClientID: "31", Username: "alice", CommonName: "alice", RealAddress: "198.51.100.31:50001", VirtualAddress: "10.8.0.31", ConnectedSince: time.Now().Add(-30 * time.Second)},
+			{ClientID: "32", Username: "carol", CommonName: "carol", RealAddress: "198.51.100.32:50002", VirtualAddress: "10.8.0.32", ConnectedSince: time.Now().Add(-5 * time.Second)},
+		},
+	}
+	p2 := New(cfg, st, rad, nil, mgmt2)
+	if err := p2.SyncInterimSessions(ctx); err != nil {
+		t.Fatalf("SyncInterimSessions (failList): %v", err)
+	}
+	if s, _ := st.GetSessionByAcctID(ctx, "sess-exp"); s.Status != store.SessionStatusActive {
+		t.Fatalf("expired session MUST remain active when confirmation ListClients fails, got %s", s.Status)
+	}
+	for _, a := range rad.accts {
+		if a.Username == "alice" && a.Status == radiusclient.AcctStatusStop {
+			t.Fatalf("MUST NOT send Accounting-Stop when confirmation ListClients fails: %+v", a)
+		}
+	}
+
+	// Case 3: Confirmed closure -> StopSession + Accounting-Stop(Session-Timeout), carol stays connected!
+	mgmt3 := &flakyPluginMgmt{
+		clients: []openvpn.ClientInfo{
+			{ClientID: "31", Username: "alice", CommonName: "alice", RealAddress: "198.51.100.31:50001", VirtualAddress: "10.8.0.31", ConnectedSince: time.Now().Add(-30 * time.Second)},
+			{ClientID: "32", Username: "carol", CommonName: "carol", RealAddress: "198.51.100.32:50002", VirtualAddress: "10.8.0.32", ConnectedSince: time.Now().Add(-5 * time.Second)},
+		},
+	}
+	p3 := New(cfg, st, rad, nil, mgmt3)
+	if err := p3.SyncInterimSessions(ctx); err != nil {
+		t.Fatalf("SyncInterimSessions (confirmed): %v", err)
+	}
+	if s, _ := st.GetSessionByAcctID(ctx, "sess-exp"); s.Status != store.SessionStatusStopped || s.TerminateCause != "Session-Timeout" {
+		t.Fatalf("expected sess-exp stopped(Session-Timeout), got %+v", s)
+	}
+	if s, _ := st.GetSessionByAcctID(ctx, "sess-ok"); s.Status != store.SessionStatusActive {
+		t.Fatalf("expected carol active, got %+v", s)
+	}
+	foundStop := false
+	for _, a := range rad.accts {
+		if a.Username == "alice" && a.Status == radiusclient.AcctStatusStop && a.TerminateCause == "Session-Timeout" {
+			foundStop = true
+		}
+	}
+	if !foundStop {
+		t.Fatalf("expected Accounting-Stop(Session-Timeout) after positive closure confirmation")
+	}
+}
+
+func TestOpenVPN2710AuthPendingInteroperabilityAndHandoffErrors(t *testing.T) {
+	tmpDir := t.TempDir()
+	pendingFile := filepath.Join(tmpDir, "auth_pending")
+	_ = os.WriteFile(pendingFile, nil, 0600)
+
+	// 1. IV_SSO matching semantics (OpenVPN 2.7.10 ssl_verify.c check_auth_pending_method)
+	if SupportsAuthPendingMethod("IV_SSO=openurl,webauth", "") {
+		t.Fatalf("blank method must never match IV_SSO")
+	}
+	if SupportsAuthPendingMethod("IV_SSO=openurl,webauth", "crtext") {
+		t.Fatalf("crtext must not match IV_SSO=openurl,webauth")
+	}
+	if !SupportsAuthPendingMethod("IV_VER=2.7.10\nIV_SSO=openurl,crtext\n", "crtext") {
+		t.Fatalf("expected crtext to match multi-line peer_info IV_SSO")
+	}
+
+	// 2. WriteAuthPendingSSO rejects blank/unsupported methods and accepts valid advertised method
+	if err := WriteAuthPendingSSO(pendingFile, 65, "", "Wait", "openurl,crtext"); err == nil {
+		t.Fatalf("expected error on blank method")
+	}
+	if err := WriteAuthPendingSSO(pendingFile, 65, "crtext", "", "openurl,crtext"); err == nil {
+		t.Fatalf("expected error on blank extra")
+	}
+	if err := WriteAuthPendingSSO(pendingFile, 0, "crtext", "Enter code", "openurl,crtext"); err == nil {
+		t.Fatalf("expected error on non-positive timeout")
+	}
+	if err := WriteAuthPendingSSO(pendingFile, 65, "crtext", "Enter code", "openurl,webauth"); err == nil {
+		t.Fatalf("expected error when method is absent from IV_SSO")
+	}
+	if err := WriteAuthPendingSSO(pendingFile, 65, "crtext", "Enter code", "openurl,crtext"); err != nil {
+		t.Fatalf("expected valid IV_SSO method write to succeed, got %v", err)
+	}
+	got, _ := os.ReadFile(pendingFile)
+	if string(got) != "65\ncrtext\nEnter code\n" {
+		t.Fatalf("unexpected auth_pending_file content: %q", string(got))
+	}
+
+	// 3. StartDeferredAuthWorker MUST leave auth_pending_file untouched (0 bytes) in BOTH phone_wait and code modes!
+	for _, mode := range []string{"phone_wait", "code"} {
+		pFile := filepath.Join(tmpDir, "pending-"+mode)
+		_ = os.WriteFile(pFile, nil, 0600)
+		cred := filepath.Join(tmpDir, "cred-"+mode)
+		_ = os.WriteFile(cred, []byte("alice\nsecret\n"), 0600)
+		ctrl := filepath.Join(tmpDir, "ctrl-"+mode)
+		_ = os.WriteFile(ctrl, nil, 0600) // OpenVPN pre-creates auth_control_file
+		t.Setenv("auth_pending_file", pFile)
+		t.Setenv("auth_control_file", ctrl)
+
+		cfg := config.DefaultConfig()
+		cfg.Radius.MFAMode = mode
+		cfg.Radius.AuthTimeoutSeconds = 65
+		p := New(cfg, store.NewMemoryStore(), &stubRadius{}, nil, nil)
+		_ = p.StartDeferredAuthWorker(cred, "")
+		pb, _ := os.ReadFile(pFile)
+		if len(pb) != 0 {
+			t.Fatalf("mode=%s MUST leave auth_pending_file empty (0 bytes) for OpenVPN 2.6.14/2.7.10, got %q", mode, string(pb))
+		}
+	}
+
+	// 4. WriteDeferredResult & HandleAuth MUST propagate file write errors and missing CRV1 failed-reason path!
+	if err := WriteDeferredResult("", "", AuthDecision{Accepted: true}); err == nil {
+		t.Fatalf("expected error when auth_control_file is empty")
+	}
+	goodCtrl := filepath.Join(tmpDir, "good_ctrl")
+	_ = os.WriteFile(goodCtrl, nil, 0600) // OpenVPN pre-creates auth_control_file
+	if err := WriteDeferredResult(goodCtrl, "", AuthDecision{Accepted: false, Challenged: true, ChallengeLine: "CRV1:R,E:id:msg", Reason: "code required"}); err == nil {
+		t.Fatalf("expected error when challenged decision lacks auth_failed_reason_file")
+	}
+	if cb, _ := os.ReadFile(goodCtrl); strings.TrimSpace(string(cb)) != "0" {
+		t.Fatalf("expected fail-closed '0' in auth_control_file even on missing failed-reason path, got %q", string(cb))
+	}
+	badReason := filepath.Join(tmpDir, "missing-dir", "reason")
+	if err := WriteDeferredResult(goodCtrl, badReason, AuthDecision{Accepted: false, Reason: "denied"}); err == nil {
+		t.Fatalf("expected error when auth_failed_reason_file cannot be written")
+	}
+	if cb, _ := os.ReadFile(goodCtrl); strings.TrimSpace(string(cb)) != "0" {
+		t.Fatalf("expected fail-closed '0' in auth_control_file on failed reason write, got %q", string(cb))
+	}
+	badCtrl := filepath.Join(tmpDir, "missing-dir", "ctrl")
+	t.Setenv("auth_control_file", badCtrl)
+	t.Setenv("auth_failed_reason_file", "")
+	credOK := filepath.Join(tmpDir, "cred-ok")
+	_ = os.WriteFile(credOK, []byte("alice\nok\n"), 0600)
+	pAccept := New(config.DefaultConfig(), store.NewMemoryStore(), &stubRadius{
+		handler: func(context.Context, radiusclient.AuthRequest) (*radiusclient.AuthResponse, error) {
+			return &radiusclient.AuthResponse{Accepted: true, Code: "Access-Accept"}, nil
+		},
+	}, nil, nil)
+	if err := pAccept.HandleAuth(context.Background(), credOK); err == nil {
+		t.Fatalf("expected HandleAuth to propagate auth_control_file write failure even when RADIUS accepted")
+	}
+}
+
+func TestDeferredCancellationLateApprovalLeavesZeroFilesAndZeroSessions(t *testing.T) {
+	ctx := context.Background()
+
+	// Case 1: phone_wait mode — OpenVPN unlinks control/pending/reason files while RADIUS wait is in flight,
+	// then RADIUS returns Access-Accept AFTER client already failed!
+	// Expected: ErrAuthControlGone, ZERO leftover files, ZERO sessions rows, Access-Reject audit log (NO Access-Accept!).
+	t.Run("phone_wait_late_accept_discarded", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		credDir := t.TempDir()
+		ctrl := filepath.Join(tmpDir, "ovpn_acf")
+		pending := filepath.Join(tmpDir, "ovpn_apf")
+		reason := filepath.Join(tmpDir, "ovpn_afr")
+		for _, f := range []string{ctrl, pending, reason} {
+			if err := os.WriteFile(f, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		privCred := filepath.Join(credDir, "priv-cred")
+		_ = os.WriteFile(privCred, []byte("alice\nsecret\n"), 0600)
+
+		t.Setenv("auth_control_file", ctrl)
+		t.Setenv("auth_pending_file", pending)
+		t.Setenv("auth_failed_reason_file", reason)
+		t.Setenv("untrusted_ip", "198.51.100.70")
+		t.Setenv("untrusted_port", "51111")
+
+		st := store.NewMemoryStore()
+		cfg := config.DefaultConfig()
+		cfg.AuthPolicy = "radius_only"
+		cfg.Radius.MFAMode = "phone_wait"
+		cfg.Radius.AuthTimeoutSeconds = 65
+
+		rad := &stubRadius{
+			handler: func(_ context.Context, _ radiusclient.AuthRequest) (*radiusclient.AuthResponse, error) {
+				// Simulate OpenVPN cancelling handshake and removing all three temp files while phone approval is in flight
+				_ = os.Remove(ctrl)
+				_ = os.Remove(pending)
+				_ = os.Remove(reason)
+				// Late Access-Accept arrives anyway!
+				return &radiusclient.AuthResponse{Accepted: true, Code: "Access-Accept", FramedIPAddress: "10.8.0.70", SessionTimeout: 3600}, nil
+			},
+		}
+
+		p := New(cfg, st, rad, nil, nil)
+		err := p.RunDeferredAuthWorker(ctx, privCred)
+		if !errors.Is(err, ErrAuthControlGone) {
+			t.Fatalf("expected ErrAuthControlGone on late phone_wait approval, got %v", err)
+		}
+		if entries, _ := os.ReadDir(tmpDir); len(entries) != 0 {
+			t.Fatalf("late worker MUST NOT recreate or leave files in tmp-dir, found %d: %+v", len(entries), entries)
+		}
+		if entries, _ := os.ReadDir(credDir); len(entries) != 0 {
+			t.Fatalf("worker MUST delete private cred file immediately, found %d", len(entries))
+		}
+		if sess, _ := st.ListSessions(ctx, store.SessionFilter{}); len(sess) != 0 {
+			t.Fatalf("late approval MUST NOT create connecting or active session rows, got %+v", sess)
+		}
+		logs, _ := st.ListAuthLogs(ctx, "", 10)
+		if len(logs) == 0 || logs[0].Reply != "Access-Reject" {
+			t.Fatalf("expected Access-Reject audit log for discarded late approval, got %+v", logs)
+		}
+	})
+
+	// Case 2: code mode — Access-Challenge arrives after OpenVPN removes control/reason files.
+	// Expected: ErrAuthControlGone, ZERO leftover files, challenge purged from auth_challenges!
+	t.Run("code_late_challenge_purged", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		ctrl := filepath.Join(tmpDir, "ovpn_acf")
+		reason := filepath.Join(tmpDir, "ovpn_afr")
+		_ = os.WriteFile(ctrl, nil, 0600)
+		_ = os.WriteFile(reason, nil, 0600)
+		privCred := filepath.Join(t.TempDir(), "priv-cred")
+		_ = os.WriteFile(privCred, []byte("alice\nsecret\n"), 0600)
+
+		t.Setenv("auth_control_file", ctrl)
+		t.Setenv("auth_failed_reason_file", reason)
+		t.Setenv("untrusted_ip", "198.51.100.71")
+		t.Setenv("untrusted_port", "51112")
+
+		st := store.NewMemoryStore()
+		cfg := config.DefaultConfig()
+		cfg.AuthPolicy = "radius_only"
+		cfg.Radius.MFAMode = "code"
+		cfg.Radius.AuthTimeoutSeconds = 65
+
+		rad := &stubRadius{
+			handler: func(_ context.Context, _ radiusclient.AuthRequest) (*radiusclient.AuthResponse, error) {
+				_ = os.Remove(ctrl)
+				_ = os.Remove(reason)
+				return &radiusclient.AuthResponse{Challenged: true, Code: "Access-Challenge", State: []byte{0xaa, 0xbb}, ReplyMessage: "Code:"}, nil
+			},
+		}
+
+		p := New(cfg, st, rad, nil, nil)
+		err := p.RunDeferredAuthWorker(ctx, privCred)
+		if !errors.Is(err, ErrAuthControlGone) {
+			t.Fatalf("expected ErrAuthControlGone on late challenge delivery, got %v", err)
+		}
+		if entries, _ := os.ReadDir(tmpDir); len(entries) != 0 {
+			t.Fatalf("expected 0 leftover files in tmp-dir, found %d", len(entries))
+		}
+		if sess, _ := st.ListSessions(ctx, store.SessionFilter{}); len(sess) != 0 {
+			t.Fatalf("expected 0 session rows on undelivered challenge, got %+v", sess)
+		}
+		if cleaned, _ := st.CleanupAbandonedSessions(ctx, 0); cleaned != 0 {
+			t.Fatalf("expected 0 abandoned sessions to remain")
+		}
+		logs, _ := st.ListAuthLogs(ctx, "", 10)
+		if len(logs) == 0 || logs[0].Reply != "Access-Reject" || !strings.Contains(logs[0].Reason, "Challenge discarded") {
+			t.Fatalf("expected discarded challenge Access-Reject audit log, got %+v", logs)
+		}
+	})
+}
+
+func TestSessionLifecycleAuthorizedConnectingActiveExpiryAndCorrelation(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	cfg := config.DefaultConfig()
+	cfg.AuthPolicy = "radius_only"
+	cfg.Radius.Enabled = true
+	cfg.Radius.AuthenticationOnly = false
+
+	rad := &stubRadius{
+		handler: func(_ context.Context, req radiusclient.AuthRequest) (*radiusclient.AuthResponse, error) {
+			return &radiusclient.AuthResponse{Accepted: true, Code: "Access-Accept", SessionTimeout: 3600}, nil
+		},
+	}
+	p := New(cfg, st, rad, nil, nil)
+	tmpDir := t.TempDir()
+
+	// 1. Isolated component hook test (empty untrusted_ip / clientID) -> Authorized in auth_logs, ZERO session rows!
+	t.Setenv("untrusted_ip", "")
+	t.Setenv("untrusted_port", "")
+	t.Setenv("trusted_ip", "")
+	t.Setenv("trusted_port", "")
+	t.Setenv("auth_control_file", "")
+	credIso := filepath.Join(tmpDir, "cred-iso")
+	_ = os.WriteFile(credIso, []byte("alice\nok\n"), 0600)
+	if dec := p.EvaluateAuth(ctx, credIso); !dec.Accepted || dec.SessionTimeout != 3600 {
+		t.Fatalf("expected isolated auth accepted with 3600s timeout, got %+v", dec)
+	}
+	if sess, _ := st.ListSessions(ctx, store.SessionFilter{}); len(sess) != 0 {
+		t.Fatalf("isolated auth without client_id MUST NOT leave orphan session rows, got %+v", sess)
+	}
+
+	// 2. Real handshake (clientID set) -> "connecting" row, excluded from FindActiveSessions & CountActiveSessionsByUser!
+	t.Setenv("untrusted_ip", "198.51.100.44")
+	t.Setenv("untrusted_port", "52001")
+	if dec := p.EvaluateAuth(ctx, credIso); !dec.Accepted {
+		t.Fatalf("expected handshake auth accepted")
+	}
+	connList, _ := st.ListSessions(ctx, store.SessionFilter{Status: store.SessionStatusConnecting})
+	if len(connList) != 1 || connList[0].Status != store.SessionStatusConnecting || connList[0].SessionTimeout != 3600 {
+		t.Fatalf("expected 1 connecting session with 3600s timeout, got %+v", connList)
+	}
+	if active, _ := st.FindActiveSessions(ctx, "", "alice", ""); len(active) != 0 {
+		t.Fatalf("connecting row MUST be excluded from FindActiveSessions, got %+v", active)
+	}
+	if cnt, _ := st.CountActiveSessionsByUser(ctx, "alice"); cnt != 0 {
+		t.Fatalf("connecting row MUST NOT count as live tunnel, got %d", cnt)
+	}
+
+	// 3. Aborted handshake before client-connect -> HandleDisconnect removes connecting row with ZERO Accounting-Stop!
+	t.Setenv("username", "alice")
+	if err := p.HandleDisconnect(ctx); err != nil {
+		t.Fatalf("HandleDisconnect on connecting row failed: %v", err)
+	}
+	if sess, _ := st.ListSessions(ctx, store.SessionFilter{}); len(sess) != 0 {
+		t.Fatalf("expected connecting row deleted on abort, got %+v", sess)
+	}
+	for _, a := range rad.accts {
+		if a.Status == radiusclient.AcctStatusStop {
+			t.Fatalf("MUST NOT send Accounting-Stop for aborted connecting row: %+v", a)
+		}
+	}
+
+	// 4. Normal connect flow: connecting -> HandleConnect promotes to active with SessionTimeout=3600 preserved,
+	//    and a different username on the same clientID does NOT hijack alice's connecting row!
+	if dec := p.EvaluateAuth(ctx, credIso); !dec.Accepted {
+		t.Fatalf("expected auth accepted for connect promotion")
+	}
+	t.Setenv("username", "bob")
+	t.Setenv("ifconfig_pool_remote_ip", "10.8.0.99")
+	if err := p.HandleConnect(ctx, filepath.Join(tmpDir, "ccd-bob")); err != nil {
+		t.Fatalf("HandleConnect(bob) failed: %v", err)
+	}
+	allConn, _ := st.ListSessions(ctx, store.SessionFilter{Status: store.SessionStatusConnecting})
+	if len(allConn) != 1 || allConn[0].Username != "alice" {
+		t.Fatalf("different user MUST NOT hijack alice's connecting row, got %+v", allConn)
+	}
+	// Now alice connects cleanly
+	t.Setenv("username", "alice")
+	t.Setenv("ifconfig_pool_remote_ip", "10.8.0.44")
+	if err := p.HandleConnect(ctx, filepath.Join(tmpDir, "ccd-alice")); err != nil {
+		t.Fatalf("HandleConnect(alice) failed: %v", err)
+	}
+	activeAlice, _ := st.FindActiveSessions(ctx, "", "alice", "10.8.0.44")
+	if len(activeAlice) != 1 || activeAlice[0].Status != store.SessionStatusActive || activeAlice[0].SessionTimeout != 3600 {
+		t.Fatalf("expected alice promoted to active with 3600s timeout, got %+v", activeAlice)
+	}
+
+	// 5. CleanupAbandonedSessions prunes connecting rows with empty client_id or older than TTL
+	_, _ = st.StartSession(ctx, &store.Session{AcctSessionID: "keep-active", ClientID: "198.51.100.99:9999", Username: "keep", FramedIP: "10.8.0.98"})
+	if err := p.SyncInterimSessions(ctx); err != nil {
+		t.Fatalf("SyncInterimSessions nil mgmt failed: %v", err)
+	}
+	if _, err := st.GetSessionByAcctID(ctx, "keep-active"); err != nil {
+		t.Fatalf("active session must survive abandoned cleanup")
+	}
+}
+
+type groupAwareLDAP struct {
+	calls atomic.Int32
+}
+
+func (g *groupAwareLDAP) Authenticate(_ context.Context, username, password string) (*ldapauth.AuthResult, error) {
+	g.calls.Add(1)
+	if username == "ldap-member" && password == "ValidLDAPPass!1" {
+		return &ldapauth.AuthResult{
+			Username: "ldap-member",
+			DN:       "uid=ldap-member,ou=users,dc=example,dc=com",
+			FullName: "LDAP Group Member",
+			Email:    "ldap-member@example.com",
+		}, nil
+	}
+	if username == "ldap-nonmember" && password == "ValidLDAPPass!1" {
+		return nil, errors.New("user is not a member of required LDAP group")
+	}
+	return nil, errors.New("invalid LDAP credentials")
+}
+
+func TestLDAPOnlyDeferredTunnelEstablishmentRejectionsAndRadiusOnlyIsolation(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	cfg := config.DefaultConfig()
+	cfg.AuthPolicy = "chain"
+	cfg.AuthOrder = []string{"ldap"}
+	cfg.Radius.Enabled = false
+	cfg.Radius.AuthenticationOnly = true // LDAP-only, no RADIUS, no MFA
+	cfg.LDAP.Enabled = true
+	cfg.LDAP.AutoProvision = true
+	cfg.LDAP.DirectoryType = "openldap"
+
+	ldapStub := &groupAwareLDAP{}
+	p := New(cfg, st, &stubRadius{}, ldapStub, nil)
+	tmpDir := t.TempDir()
+
+	// Helper running deferred auth worker with pre-created OpenVPN 2.6.14 files
+	runCase := func(name, user, pass, clientPort string, unlinkBeforeDone bool) (ctrlVal string, pendingLen int, err error) {
+		caseDir := filepath.Join(tmpDir, name)
+		_ = os.MkdirAll(caseDir, 0700)
+		ctrl := filepath.Join(caseDir, "acf")
+		pending := filepath.Join(caseDir, "apf")
+		reason := filepath.Join(caseDir, "afr")
+		for _, f := range []string{ctrl, pending, reason} {
+			_ = os.WriteFile(f, nil, 0600)
+		}
+		cred := filepath.Join(t.TempDir(), "cred-"+name)
+		_ = os.WriteFile(cred, []byte(user+"\n"+pass+"\n"), 0600)
+
+		t.Setenv("auth_control_file", ctrl)
+		t.Setenv("auth_pending_file", pending)
+		t.Setenv("auth_failed_reason_file", reason)
+		t.Setenv("untrusted_ip", "198.51.100.88")
+		t.Setenv("untrusted_port", clientPort)
+
+		if unlinkBeforeDone {
+			_ = os.Remove(ctrl)
+		}
+		err = p.RunDeferredAuthWorker(ctx, cred)
+		if cb, rerr := os.ReadFile(ctrl); rerr == nil {
+			ctrlVal = strings.TrimSpace(string(cb))
+		}
+		if pb, rerr := os.ReadFile(pending); rerr == nil {
+			pendingLen = len(pb)
+		}
+		return ctrlVal, pendingLen, err
+	}
+
+	// 1. Valid LDAP group member -> auth_pending_file stays 0 bytes, auth_control_file="1",
+	//    connecting row promoted by HandleConnect to active tunnel (AuthSource="ldap")!
+	ctrlVal, pendLen, err := runCase("member", "ldap-member", "ValidLDAPPass!1", "53001", false)
+	if err != nil || ctrlVal != "1" || pendLen != 0 {
+		t.Fatalf("LDAP group member expected accept with 0-byte pending file, got ctrl=%q pendLen=%d err=%v", ctrlVal, pendLen, err)
+	}
+	t.Setenv("untrusted_ip", "198.51.100.88")
+	t.Setenv("untrusted_port", "53001")
+	t.Setenv("username", "ldap-member")
+	t.Setenv("ifconfig_pool_remote_ip", "10.8.0.90")
+	if err := p.HandleConnect(ctx, filepath.Join(tmpDir, "ccd-ldap")); err != nil {
+		t.Fatalf("HandleConnect(ldap-member) failed: %v", err)
+	}
+	active, _ := st.FindActiveSessions(ctx, "", "ldap-member", "10.8.0.90")
+	if len(active) != 1 || active[0].Status != store.SessionStatusActive || active[0].AuthSource != "ldap" {
+		t.Fatalf("expected active LDAP tunnel session, got %+v", active)
+	}
+	if err := p.HandleDisconnect(ctx); err != nil {
+		t.Fatalf("HandleDisconnect(ldap-member) failed: %v", err)
+	}
+
+	// 2. Valid user but non-member -> denied, 0-byte pending file, ZERO active or connecting sessions!
+	ctrlVal, pendLen, err = runCase("nonmember", "ldap-nonmember", "ValidLDAPPass!1", "53002", false)
+	if err == nil || ctrlVal != "0" || pendLen != 0 {
+		t.Fatalf("LDAP non-member expected deny with ctrl=0 and 0-byte pending file, got ctrl=%q pendLen=%d err=%v", ctrlVal, pendLen, err)
+	}
+	if sess, _ := st.FindActiveSessions(ctx, "", "ldap-nonmember", ""); len(sess) != 0 {
+		t.Fatalf("non-member must have zero active sessions, got %+v", sess)
+	}
+	if conn, _ := st.ListSessions(ctx, store.SessionFilter{Username: "ldap-nonmember", Status: store.SessionStatusConnecting}); len(conn) != 0 {
+		t.Fatalf("non-member must have zero connecting sessions, got %+v", conn)
+	}
+
+	// 3. Wrong password -> denied, 0-byte pending file, ZERO active or connecting sessions!
+	ctrlVal, pendLen, err = runCase("badpw", "ldap-member", "WrongPass!", "53003", false)
+	if err == nil || ctrlVal != "0" || pendLen != 0 {
+		t.Fatalf("LDAP wrong password expected deny with ctrl=0 and 0-byte pending file, got ctrl=%q pendLen=%d err=%v", ctrlVal, pendLen, err)
+	}
+	if sess, _ := st.FindActiveSessions(ctx, "", "ldap-member", ""); len(sess) != 0 {
+		t.Fatalf("wrong password must leave zero active sessions, got %+v", sess)
+	}
+
+	// 4. Cancelled handshake before LDAP worker runs -> ErrAuthControlGone, ZERO new session rows!
+	if _, _, err := runCase("cancelled", "ldap-member", "ValidLDAPPass!1", "53004", true); !errors.Is(err, ErrAuthControlGone) {
+		t.Fatalf("expected ErrAuthControlGone on cancelled LDAP handshake, got %v", err)
+	}
+	if conn, _ := st.ListSessions(ctx, store.SessionFilter{Status: store.SessionStatusConnecting}); len(conn) != 0 {
+		t.Fatalf("cancelled LDAP handshake must leave zero connecting rows, got %+v", conn)
+	}
+
+	// 5. Preserve radius_only isolation: even with LDAP enabled and AuthOrder=["ldap","radius"], ZERO LDAP calls!
+	beforeCalls := ldapStub.calls.Load()
+	cfgRadOnly := config.DefaultConfig()
+	cfgRadOnly.AuthPolicy = "radius_only"
+	cfgRadOnly.AuthOrder = []string{"ldap", "radius"}
+	cfgRadOnly.LDAP.Enabled = true
+	cfgRadOnly.Radius.Enabled = true
+	pRadOnly := New(cfgRadOnly, st, &stubRadius{}, ldapStub, nil)
+	credRad := filepath.Join(t.TempDir(), "cred-radonly")
+	_ = os.WriteFile(credRad, []byte("ldap-member\nValidLDAPPass!1\n"), 0600)
+	t.Setenv("auth_control_file", "")
+	if dec := pRadOnly.EvaluateAuth(ctx, credRad); dec.Accepted {
+		t.Fatalf("radius_only MUST deny when RADIUS rejects even with valid LDAP credentials")
+	}
+	if ldapStub.calls.Load() != beforeCalls {
+		t.Fatalf("radius_only MUST NEVER invoke LDAP (before=%d after=%d)", beforeCalls, ldapStub.calls.Load())
 	}
 }

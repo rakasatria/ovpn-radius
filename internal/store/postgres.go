@@ -93,9 +93,33 @@ CREATE TABLE IF NOT EXISTS admin_users (
 	username TEXT NOT NULL UNIQUE,
 	password_hash TEXT NOT NULL,
 	role TEXT NOT NULL DEFAULT 'admin',
+	status TEXT NOT NULL DEFAULT 'active',
+	session_version BIGINT NOT NULL DEFAULT 1,
+	last_login_at TIMESTAMPTZ NULL,
+	disabled_at TIMESTAMPTZ NULL,
+	password_changed_at TIMESTAMPTZ NULL,
 	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS session_version BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ NULL;
+ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS disabled_at TIMESTAMPTZ NULL;
+ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMPTZ NULL;
+DROP INDEX IF EXISTS idx_admin_users_username_lower;
+CREATE INDEX IF NOT EXISTS idx_admin_users_username_lower_lookup ON admin_users (LOWER(username));
+
+CREATE TABLE IF NOT EXISTS admin_audit_logs (
+	id BIGSERIAL PRIMARY KEY,
+	actor_username TEXT NOT NULL DEFAULT '',
+	action TEXT NOT NULL,
+	target_username TEXT NOT NULL DEFAULT '',
+	result TEXT NOT NULL,
+	reason TEXT NOT NULL DEFAULT '',
+	client_ip TEXT NOT NULL DEFAULT '',
+	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_created_at ON admin_audit_logs(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS users (
 	id BIGSERIAL PRIMARY KEY,
@@ -244,6 +268,42 @@ CREATE TABLE IF NOT EXISTS app_settings (
 
 // --- Admin Users ---
 
+const adminSelectCols = `id, username, password_hash, role, status, session_version, last_login_at, disabled_at, password_changed_at, created_at, updated_at`
+
+func scanAdminRow(scanner interface{ Scan(dest ...any) error }) (*AdminUser, error) {
+	var a AdminUser
+	var lastLogin, disabledAt, pwChanged sql.NullTime
+	err := scanner.Scan(
+		&a.ID, &a.Username, &a.PasswordHash, &a.Role, &a.Status, &a.SessionVersion,
+		&lastLogin, &disabledAt, &pwChanged, &a.CreatedAt, &a.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if a.Role == "" {
+		a.Role = "admin"
+	}
+	if a.Status == "" {
+		a.Status = AdminStatusActive
+	}
+	if a.SessionVersion <= 0 {
+		a.SessionVersion = 1
+	}
+	if lastLogin.Valid {
+		t := lastLogin.Time
+		a.LastLoginAt = &t
+	}
+	if disabledAt.Valid {
+		t := disabledAt.Time
+		a.DisabledAt = &t
+	}
+	if pwChanged.Valid {
+		t := pwChanged.Time
+		a.PasswordChangedAt = &t
+	}
+	return &a, nil
+}
+
 func (s *PostgresStore) HasAdminUser(ctx context.Context) (bool, error) {
 	var cnt int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_users`).Scan(&cnt); err != nil {
@@ -252,54 +312,445 @@ func (s *PostgresStore) HasAdminUser(ctx context.Context) (bool, error) {
 	return cnt > 0, nil
 }
 
-func (s *PostgresStore) GetAdminByUsername(ctx context.Context, username string) (*AdminUser, error) {
-	var a AdminUser
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, username, password_hash, role, created_at, updated_at FROM admin_users WHERE username = $1`,
-		username,
-	).Scan(&a.ID, &a.Username, &a.PasswordHash, &a.Role, &a.CreatedAt, &a.UpdatedAt)
+func (s *PostgresStore) GetAdminByID(ctx context.Context, id int64) (*AdminUser, error) {
+	a, err := scanAdminRow(s.db.QueryRowContext(ctx,
+		`SELECT `+adminSelectCols+` FROM admin_users WHERE id = $1`, id,
+	))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
+	return a, err
+}
+
+func (s *PostgresStore) GetAdminByUsername(ctx context.Context, username string) (*AdminUser, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+adminSelectCols+` FROM admin_users WHERE LOWER(username) = LOWER($1) ORDER BY id ASC`,
+		strings.TrimSpace(username),
+	)
 	if err != nil {
 		return nil, err
 	}
-	return &a, nil
+	defer rows.Close()
+	var matches []AdminUser
+	for rows.Next() {
+		a, err := scanAdminRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		matches = append(matches, *a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return pickUnambiguousAdmin(matches, username)
+}
+
+func (s *PostgresStore) ListAdmins(ctx context.Context, search string) ([]AdminUser, error) {
+	q := `SELECT ` + adminSelectCols + ` FROM admin_users`
+	var args []any
+	if sTrim := strings.TrimSpace(search); sTrim != "" {
+		q += ` WHERE username ILIKE $1 OR role ILIKE $1 OR status ILIKE $1`
+		args = append(args, "%"+sTrim+"%")
+	}
+	q += ` ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, LOWER(username) ASC`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []AdminUser
+	for rows.Next() {
+		a, err := scanAdminRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, *a)
+	}
+	return list, rows.Err()
+}
+
+func (s *PostgresStore) CreateAdmin(ctx context.Context, username, passwordHash, role string) (*AdminUser, error) {
+	username = strings.TrimSpace(username)
+	role = strings.TrimSpace(strings.ToLower(role))
+	if role == "" {
+		role = "admin"
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('admin_users_lower:' || LOWER($1)))`, username); err != nil {
+		return nil, err
+	}
+	var existing int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_users WHERE LOWER(username) = LOWER($1)`, username).Scan(&existing); err != nil {
+		return nil, err
+	}
+	if existing > 0 {
+		return nil, ErrDuplicate
+	}
+	a, err := scanAdminRow(tx.QueryRowContext(ctx, `
+		INSERT INTO admin_users (username, password_hash, role, status, session_version, password_changed_at)
+		VALUES ($1, $2, $3, 'active', 1, NOW())
+		RETURNING `+adminSelectCols,
+		username, passwordHash, role,
+	))
+	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, ErrDuplicate
+		}
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+// BootstrapFirstAdmin atomically creates the initial administrator and persists runtime settings
+// inside a single ACID PostgreSQL transaction so a partial failure can never leave a completed
+// install without an administrator or overwrite existing administrators.
+func (s *PostgresStore) BootstrapFirstAdmin(ctx context.Context, username, passwordHash, role, settingKey, settingValue string) (*AdminUser, error) {
+	username = strings.TrimSpace(username)
+	role = strings.TrimSpace(strings.ToLower(role))
+	if role == "" {
+		role = "admin"
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('ovpn_radius_first_run_bootstrap'))`); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('admin_users_lower:' || LOWER($1)))`, username); err != nil {
+		return nil, err
+	}
+	var cnt int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_users`).Scan(&cnt); err != nil {
+		return nil, err
+	}
+	if cnt > 0 {
+		return nil, ErrDuplicate
+	}
+	a, err := scanAdminRow(tx.QueryRowContext(ctx, `
+		INSERT INTO admin_users (username, password_hash, role, status, session_version, password_changed_at)
+		VALUES ($1, $2, $3, 'active', 1, NOW())
+		RETURNING `+adminSelectCols,
+		username, passwordHash, role,
+	))
+	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, ErrDuplicate
+		}
+		return nil, err
+	}
+	if strings.TrimSpace(settingKey) != "" {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO app_settings (key, value, updated_at)
+			VALUES ($1, $2, NOW())
+			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+			settingKey, settingValue,
+		); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+func (s *PostgresStore) DisableAdmin(ctx context.Context, id int64, actorUsername string) (*AdminUser, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	// Serialize all active-admin checks across concurrent transactions
+	rows, err := tx.QueryContext(ctx, `SELECT id, username, status FROM admin_users ORDER BY id ASC FOR UPDATE`)
+	if err != nil {
+		return nil, err
+	}
+	var targetFound bool
+	var targetUsername, targetStatus string
+	activeCount := 0
+	var allRows []AdminUser
+	for rows.Next() {
+		var rid int64
+		var ruser, rstatus string
+		if err := rows.Scan(&rid, &ruser, &rstatus); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		allRows = append(allRows, AdminUser{ID: rid, Username: ruser, Status: rstatus})
+		if rstatus == "" || rstatus == AdminStatusActive {
+			activeCount++
+		}
+		if rid == id {
+			targetFound = true
+			targetUsername = ruser
+			targetStatus = rstatus
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if !targetFound {
+		return nil, ErrNotFound
+	}
+	actorTrim := strings.TrimSpace(actorUsername)
+	var actorMatches []AdminUser
+	for _, r := range allRows {
+		if strings.EqualFold(r.Username, actorTrim) {
+			actorMatches = append(actorMatches, r)
+		}
+	}
+	if targetUsername == actorTrim {
+		return nil, ErrSelfLockout
+	}
+	if actor, aerr := pickUnambiguousAdmin(actorMatches, actorTrim); aerr == nil && actor.ID == id {
+		return nil, ErrSelfLockout
+	}
+	if (targetStatus == "" || targetStatus == AdminStatusActive) && activeCount <= 1 {
+		return nil, ErrLastActiveAdmin
+	}
+
+	a, err := scanAdminRow(tx.QueryRowContext(ctx, `
+		UPDATE admin_users
+		SET status = 'disabled',
+		    disabled_at = COALESCE(disabled_at, NOW()),
+		    session_version = session_version + 1,
+		    updated_at = NOW()
+		WHERE id = $1
+		RETURNING `+adminSelectCols,
+		id,
+	))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+func (s *PostgresStore) EnableAdmin(ctx context.Context, id int64) (*AdminUser, error) {
+	// Bump session_version on re-enable too so no pre-disable cookie can ever be restored automatically
+	a, err := scanAdminRow(s.db.QueryRowContext(ctx, `
+		UPDATE admin_users
+		SET status = 'active',
+		    disabled_at = NULL,
+		    session_version = session_version + 1,
+		    updated_at = NOW()
+		WHERE id = $1
+		RETURNING `+adminSelectCols,
+		id,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return a, err
+}
+
+func (s *PostgresStore) ResetAdminPassword(ctx context.Context, id int64, passwordHash string) (*AdminUser, error) {
+	a, err := scanAdminRow(s.db.QueryRowContext(ctx, `
+		UPDATE admin_users
+		SET password_hash = $1,
+		    password_changed_at = NOW(),
+		    session_version = session_version + 1,
+		    updated_at = NOW()
+		WHERE id = $2
+		RETURNING `+adminSelectCols,
+		passwordHash, id,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return a, err
+}
+
+func (s *PostgresStore) RecordAdminLogin(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE admin_users SET last_login_at = NOW() WHERE id = $1`, id)
+	return err
 }
 
 func (s *PostgresStore) EnsureAdminUser(ctx context.Context, username, passwordHash string) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO admin_users (username, password_hash, role)
-		VALUES ($1, $2, 'admin')
-		ON CONFLICT (username) DO NOTHING`,
+	username = strings.TrimSpace(username)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('admin_users_lower:' || LOWER($1)))`, username); err != nil {
+		return err
+	}
+	var existing int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_users WHERE LOWER(username) = LOWER($1)`, username).Scan(&existing); err != nil {
+		return err
+	}
+	if existing > 0 {
+		return tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO admin_users (username, password_hash, role, status, session_version, password_changed_at)
+		VALUES ($1, $2, 'admin', 'active', 1, NOW())`,
 		username, passwordHash,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *PostgresStore) UpsertAdminUser(ctx context.Context, username, passwordHash string) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO admin_users (username, password_hash, role)
-		VALUES ($1, $2, 'admin')
-		ON CONFLICT (username) DO UPDATE SET password_hash = EXCLUDED.password_hash, updated_at = NOW()`,
-		username, passwordHash,
-	)
-	return err
-}
+	username = strings.TrimSpace(username)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 
-func (s *PostgresStore) UpdateAdminPassword(ctx context.Context, username, passwordHash string) error {
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE admin_users SET password_hash = $1, updated_at = NOW() WHERE username = $2`,
-		passwordHash, username,
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('admin_users_lower:' || LOWER($1)))`, username); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT `+adminSelectCols+` FROM admin_users WHERE LOWER(username) = LOWER($1) ORDER BY id ASC FOR UPDATE`,
+		username,
 	)
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
+	var matches []AdminUser
+	for rows.Next() {
+		a, err := scanAdminRow(rows)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		matches = append(matches, *a)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(matches) == 0 {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO admin_users (username, password_hash, role, status, session_version, password_changed_at)
+			VALUES ($1, $2, 'admin', 'active', 1, NOW())`,
+			username, passwordHash,
+		); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	target, err := pickUnambiguousAdmin(matches, username)
+	if err != nil {
+		return ErrDuplicate
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE admin_users
+		SET password_hash = $1,
+		    password_changed_at = NOW(),
+		    session_version = session_version + 1,
+		    updated_at = NOW()
+		WHERE id = $2`,
+		passwordHash, target.ID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *PostgresStore) UpdateAdminPassword(ctx context.Context, username, passwordHash string) error {
+	username = strings.TrimSpace(username)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT `+adminSelectCols+` FROM admin_users WHERE LOWER(username) = LOWER($1) ORDER BY id ASC FOR UPDATE`,
+		username,
+	)
+	if err != nil {
+		return err
+	}
+	var matches []AdminUser
+	for rows.Next() {
+		a, err := scanAdminRow(rows)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		matches = append(matches, *a)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	target, err := pickUnambiguousAdmin(matches, username)
+	if err != nil {
 		return ErrNotFound
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE admin_users
+		SET password_hash = $1,
+		    password_changed_at = NOW(),
+		    session_version = session_version + 1,
+		    updated_at = NOW()
+		WHERE id = $2`,
+		passwordHash, target.ID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *PostgresStore) InsertAdminAuditLog(ctx context.Context, entry *AdminAuditLog) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO admin_audit_logs (actor_username, action, target_username, result, reason, client_ip)
+		VALUES ($1, $2, $3, $4, $5, $6)`,
+		entry.ActorUsername, entry.Action, entry.TargetUsername, entry.Result, entry.Reason, entry.ClientIP,
+	)
+	return err
+}
+
+func (s *PostgresStore) ListAdminAuditLogs(ctx context.Context, search string, limit int) ([]AdminAuditLog, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	q := `SELECT id, actor_username, action, target_username, result, reason, client_ip, created_at FROM admin_audit_logs`
+	var args []any
+	argIdx := 1
+	if sTrim := strings.TrimSpace(search); sTrim != "" {
+		q += fmt.Sprintf(` WHERE actor_username ILIKE $%d OR target_username ILIKE $%d OR action ILIKE $%d OR result ILIKE $%d`, argIdx, argIdx, argIdx, argIdx)
+		args = append(args, "%"+sTrim+"%")
+		argIdx++
+	}
+	q += fmt.Sprintf(` ORDER BY created_at DESC, id DESC LIMIT $%d`, argIdx)
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []AdminAuditLog
+	for rows.Next() {
+		var l AdminAuditLog
+		if err := rows.Scan(&l.ID, &l.ActorUsername, &l.Action, &l.TargetUsername, &l.Result, &l.Reason, &l.ClientIP, &l.CreatedAt); err != nil {
+			return nil, err
+		}
+		list = append(list, l)
+	}
+	return list, rows.Err()
 }
 
 // --- VPN / RADIUS Users ---
@@ -806,18 +1257,43 @@ func scanSession(scanner interface{ Scan(...any) error }) (*Session, error) {
 }
 
 func (s *PostgresStore) UpsertAuthSession(ctx context.Context, sess *Session) (*Session, error) {
-	if sess.ClientID != "" {
-		existing, err := s.GetActiveSessionByClientID(ctx, sess.ClientID)
-		if err == nil && existing != nil {
+	_, _ = s.CleanupAbandonedSessions(ctx, DefaultConnectingSessionTTL)
+	if strings.TrimSpace(sess.ClientID) == "" {
+		// Do not persist uncorrelatable pre-connect rows (e.g. isolated hook tests without untrusted_ip).
+		cp := *sess
+		return &cp, nil
+	}
+	if existing, err := s.GetActiveSessionByClientID(ctx, sess.ClientID); err == nil && existing != nil {
+		if existing.Status == SessionStatusActive {
+			// Only update an active tunnel in-place on TLS renegotiation for the SAME user.
+			if strings.EqualFold(existing.Username, sess.Username) {
+				_, err = s.db.ExecContext(ctx, `
+					UPDATE sessions SET
+						username = $1,
+						class_hex = CASE WHEN $2 <> '' THEN $2 ELSE class_hex END,
+						framed_ip = CASE WHEN $3 <> '' THEN $3 ELSE framed_ip END,
+						session_timeout = CASE WHEN $4 > 0 THEN $4 ELSE session_timeout END,
+						last_update_time = NOW()
+					WHERE id = $5`,
+					sess.Username, sess.ClassHex, sess.FramedIP, sess.SessionTimeout, existing.ID,
+				)
+				if err != nil {
+					return nil, err
+				}
+				return s.GetSessionByAcctID(ctx, existing.AcctSessionID)
+			}
+		} else if IsPreConnectStatus(existing.Status) {
 			_, err = s.db.ExecContext(ctx, `
 				UPDATE sessions SET
+					status = 'connecting',
 					username = $1,
-					class_hex = CASE WHEN $2 <> '' THEN $2 ELSE class_hex END,
-					framed_ip = CASE WHEN $3 <> '' THEN $3 ELSE framed_ip END,
-					session_timeout = CASE WHEN $4 > 0 THEN $4 ELSE session_timeout END,
+					auth_source = CASE WHEN $2 <> '' THEN $2 ELSE auth_source END,
+					class_hex = CASE WHEN $3 <> '' THEN $3 ELSE class_hex END,
+					framed_ip = CASE WHEN $4 <> '' THEN $4 ELSE framed_ip END,
+					session_timeout = CASE WHEN $5 > 0 THEN $5 ELSE session_timeout END,
 					last_update_time = NOW()
-				WHERE id = $5`,
-				sess.Username, sess.ClassHex, sess.FramedIP, sess.SessionTimeout, existing.ID,
+				WHERE id = $6`,
+				sess.Username, sess.AuthSource, sess.ClassHex, sess.FramedIP, sess.SessionTimeout, existing.ID,
 			)
 			if err != nil {
 				return nil, err
@@ -826,8 +1302,8 @@ func (s *PostgresStore) UpsertAuthSession(ctx context.Context, sess *Session) (*
 		}
 	}
 
-	if sess.Status == "" {
-		sess.Status = SessionStatusAuthenticating
+	if sess.Status == "" || sess.Status == SessionStatusAuthenticating {
+		sess.Status = SessionStatusConnecting
 	}
 	out := *sess
 	err := s.db.QueryRowContext(ctx, `
@@ -922,10 +1398,20 @@ func (s *PostgresStore) GetSessionByAcctID(ctx context.Context, acctSessionID st
 }
 
 func (s *PostgresStore) GetActiveSessionByClientID(ctx context.Context, clientID string) (*Session, error) {
+	clientID = strings.TrimSpace(clientID)
+	if clientID == "" {
+		return nil, ErrNotFound
+	}
+	maxAgeMs := DefaultConnectingSessionTTL.Milliseconds()
 	sess, err := scanSession(s.db.QueryRowContext(ctx, `
 		SELECT `+sessionSelectCols+` FROM sessions
-		WHERE client_id = $1 AND status IN ('authenticating', 'active')
-		ORDER BY start_time DESC LIMIT 1`, clientID))
+		WHERE client_id = $1
+		  AND (
+		    status = 'active'
+		    OR (status IN ('connecting', 'authenticating') AND last_update_time >= NOW() - ($2 * INTERVAL '1 millisecond'))
+		  )
+		ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, start_time DESC
+		LIMIT 1`, clientID, maxAgeMs))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -935,7 +1421,8 @@ func (s *PostgresStore) GetActiveSessionByClientID(ctx context.Context, clientID
 func (s *PostgresStore) FindActiveSessions(ctx context.Context, acctSessionID, username, framedIP string) ([]Session, error) {
 	var conds []string
 	var args []any
-	conds = append(conds, "status IN ('active', 'authenticating')")
+	// Pre-connect (connecting/authenticating) rows have no live OpenVPN tunnel and must never be targeted by DAS/interim sync.
+	conds = append(conds, "status = 'active'")
 	if acctSessionID != "" {
 		args = append(args, acctSessionID)
 		conds = append(conds, fmt.Sprintf("acct_session_id = $%d", len(args)))
@@ -977,8 +1464,12 @@ func (s *PostgresStore) ListSessions(ctx context.Context, filter SessionFilter) 
 	var conds []string
 	var args []any
 	if filter.Status != "" {
-		args = append(args, filter.Status)
-		conds = append(conds, fmt.Sprintf("status = $%d", len(args)))
+		if IsPreConnectStatus(filter.Status) {
+			conds = append(conds, "status IN ('connecting', 'authenticating')")
+		} else {
+			args = append(args, filter.Status)
+			conds = append(conds, fmt.Sprintf("status = $%d", len(args)))
+		}
 	}
 	if filter.Username != "" {
 		args = append(args, "%"+filter.Username+"%")
@@ -1029,9 +1520,32 @@ func (s *PostgresStore) ListSessions(ctx context.Context, filter SessionFilter) 
 	return list, rows.Err()
 }
 
+func (s *PostgresStore) DeleteSessionByAcctID(ctx context.Context, acctSessionID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE acct_session_id = $1`, acctSessionID)
+	return err
+}
+
 func (s *PostgresStore) DeleteSessionByClientID(ctx context.Context, clientID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE client_id = $1`, clientID)
 	return err
+}
+
+func (s *PostgresStore) CleanupAbandonedSessions(ctx context.Context, maxAge time.Duration) (int64, error) {
+	if maxAge <= 0 {
+		maxAge = DefaultConnectingSessionTTL
+	}
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM auth_challenges WHERE expires_at < NOW()`)
+	res, err := s.db.ExecContext(ctx, `
+		DELETE FROM sessions
+		WHERE status IN ('connecting', 'authenticating')
+		  AND (client_id = '' OR last_update_time < NOW() - ($1 * INTERVAL '1 millisecond'))`,
+		maxAge.Milliseconds(),
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }
 
 // --- Auth Challenges (single-use opaque RADIUS State for OpenVPN CRV1 code mode) ---
