@@ -1,0 +1,142 @@
+{{define "pki.tmpl"}}
+<div id="pki-panel">
+  <div class="page-header">
+    <div>
+      <h2>Post-Quantum Cryptography (PQC) Certificates</h2>
+      <div class="page-sub">NIST FIPS 204 (ML-DSA-65/87/44), FIPS 205 (SLH-DSA) X.509 certificates + FIPS 203 (X25519MLKEM768) TLS 1.3 profiles.</div>
+    </div>
+    <div class="actions">
+      <a class="btn btn-outline" href="/api/pki/ca.crt">Download CA</a>
+      <a class="btn btn-outline" href="/api/pki/crl.pem">Download CRL</a>
+      <button class="btn btn-primary" hx-post="/ui/pki/export" hx-target="#pki-panel" hx-swap="outerHTML">Export to OpenVPN Dir</button>
+    </div>
+  </div>
+
+  {{if .Message}}<div class="alert alert-ok">{{.Message}}</div>{{end}}
+  {{if .Error}}<div class="alert alert-error">{{.Error}}</div>{{end}}
+
+  <div class="grid-2 mb">
+    <div class="card">
+      <div class="card-head"><h3>OpenSSL PQC Engine</h3></div>
+      <div class="kv-list">
+        <div class="kv-row"><span class="kv-k">OpenSSL Version</span><span class="mono">{{.Caps.OpenSSLVersion}}</span></div>
+        <div class="kv-row"><span class="kv-k">ML-DSA (FIPS 204)</span><span class="badge {{if .Caps.MLDSASupported}}badge-purple{{else}}badge-amber{{end}}">{{if .Caps.MLDSASupported}}Supported{{else}}Unavailable{{end}}</span></div>
+        <div class="kv-row"><span class="kv-k">SLH-DSA (FIPS 205)</span><span class="badge {{if .Caps.SLHDSASupported}}badge-purple{{end}}">{{if .Caps.SLHDSASupported}}Supported{{else}}Unavailable{{end}}</span></div>
+        <div class="kv-row"><span class="kv-k">ML-KEM (FIPS 203)</span><span class="badge {{if .Caps.MLKEMSupported}}badge-purple{{end}}">{{if .Caps.MLKEMSupported}}Supported{{else}}Unavailable{{end}}</span></div>
+        <div class="kv-row"><span class="kv-k">OpenVPN TLS 1.3 Groups</span><span class="mono">{{.Config.OpenVPN.TLSGroups}}</span></div>
+        <div class="kv-row"><span class="kv-k">Data Ciphers</span><span class="mono">{{.Config.OpenVPN.DataCiphers}}</span></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3>Root Certificate Authority</h3></div>
+      {{if .CA}}
+      <div class="kv-list mb">
+        <div class="kv-row"><span class="kv-k">CA Name</span><strong>{{.CA.Name}}</strong></div>
+        <div class="kv-row"><span class="kv-k">Algorithm</span><span class="badge badge-purple">{{.CA.Algorithm}}</span></div>
+        <div class="kv-row"><span class="kv-k">Subject</span><span class="mono">{{.CA.Subject}}</span></div>
+        <div class="kv-row"><span class="kv-k">Serial</span><span class="mono">{{shortID .CA.Serial 18}}</span></div>
+        <div class="kv-row"><span class="kv-k">Valid Until</span><span>{{fmtTime .CA.ValidTo}}</span></div>
+      </div>
+      {{else}}
+      <div class="alert alert-info">No Root CA initialized yet. Initialize a Post-Quantum ML-DSA-65 CA below.</div>
+      {{end}}
+      <details {{if not .CA}}open{{end}}>
+        <summary>{{if .CA}}Rotate / Re-initialize Root CA{{else}}Initialize PQC Root CA{{end}}</summary>
+        <form class="form-grid mt" hx-post="/ui/pki/init-ca" hx-target="#pki-panel" hx-swap="outerHTML">
+          <label>CA Common Name <input type="text" name="common_name" value="OpenVPN PQC Root CA" required></label>
+          <label>Signature Algorithm
+            <select name="algorithm">
+              <option value="ML-DSA-65" selected>ML-DSA-65 (FIPS 204 PQC - Recommended)</option>
+              <option value="ML-DSA-87">ML-DSA-87 (FIPS 204 PQC - Level 5)</option>
+              <option value="ML-DSA-44">ML-DSA-44 (FIPS 204 PQC - Level 2)</option>
+              <option value="SLH-DSA-SHA2-128s">SLH-DSA-SHA2-128s (FIPS 205 PQC)</option>
+              <option value="ED25519">Ed25519 (Classical Fallback)</option>
+              <option value="ECDSA-P384">ECDSA P-384 (Classical Fallback)</option>
+            </select>
+          </label>
+          <label>Validity (days) <input type="number" name="validity_days" value="3650"></label>
+          <div style="display:flex;align-items:flex-end">
+            <button type="submit" class="btn btn-primary">Create PQC CA</button>
+          </div>
+        </form>
+      </details>
+    </div>
+  </div>
+
+  <div class="card mb">
+    <details>
+      <summary>+ Issue New PQC Server or Client Certificate</summary>
+      <form class="form-grid mt" hx-post="/ui/pki/certs" hx-target="#pki-panel" hx-swap="outerHTML">
+        <label>Certificate Type
+          <select name="cert_type">
+            <option value="client">Client Certificate (.ovpn profile)</option>
+            <option value="server">OpenVPN Server Certificate</option>
+          </select>
+        </label>
+        <label>Algorithm
+          <select name="algorithm">
+            <option value="">Same as CA (Recommended)</option>
+            <option value="ML-DSA-65">ML-DSA-65 (FIPS 204 PQC)</option>
+            <option value="ML-DSA-87">ML-DSA-87 (FIPS 204 PQC)</option>
+            <option value="ML-DSA-44">ML-DSA-44 (FIPS 204 PQC)</option>
+            <option value="SLH-DSA-SHA2-128s">SLH-DSA-SHA2-128s (FIPS 205 PQC)</option>
+            <option value="ED25519">Ed25519 (Classical)</option>
+          </select>
+        </label>
+        <label>Common Name <input type="text" name="common_name" placeholder="alice or vpn.example.com" required></label>
+        <label>Username (for client cert) <input type="text" name="username" placeholder="Optional"></label>
+        <label>SANs (server cert, comma-separated) <input type="text" name="sans" placeholder="vpn.example.com, 10.10.10.123"></label>
+        <label>Validity (days) <input type="number" name="validity_days" value="825"></label>
+        <div class="full actions">
+          <button type="submit" class="btn btn-primary">Issue Certificate</button>
+        </div>
+      </form>
+    </details>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h3>Issued Certificates</h3>
+      <div class="pill-bar">
+        <button class="pill {{if eq .TypeFilter ""}}active{{end}}" hx-get="/ui/pki" hx-target="#pki-panel" hx-swap="outerHTML">All</button>
+        <button class="pill {{if eq .TypeFilter "client"}}active{{end}}" hx-get="/ui/pki?type=client" hx-target="#pki-panel" hx-swap="outerHTML">Client</button>
+        <button class="pill {{if eq .TypeFilter "server"}}active{{end}}" hx-get="/ui/pki?type=server" hx-target="#pki-panel" hx-swap="outerHTML">Server</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="table">
+        <thead>
+          <tr><th>Common Name</th><th>Type</th><th>Algorithm</th><th>Serial</th><th>Expires</th><th>Status</th><th>Actions</th></tr>
+        </thead>
+        <tbody>
+          {{range .Certs}}
+          <tr>
+            <td><strong>{{.CommonName}}</strong></td>
+            <td><span class="badge">{{.CertType}}</span></td>
+            <td><span class="badge {{if isPQC .Algorithm}}badge-purple{{end}}">{{.Algorithm}}</span></td>
+            <td class="mono">{{shortID .Serial 12}}</td>
+            <td class="muted">{{fmtTime .ValidTo}}</td>
+            <td><span class="badge {{if eq .Status "active"}}badge-green{{else}}badge-red{{end}}"><span class="badge-dot"></span>{{.Status}}</span></td>
+            <td class="actions">
+              {{if and (eq .CertType "client") (eq .Status "active")}}
+                <a class="btn btn-sm btn-primary" href="/api/pki/certs/{{.ID}}/ovpn">Download .ovpn</a>
+              {{end}}
+              <a class="btn btn-sm btn-outline" href="/api/pki/certs/{{.ID}}/pem">PEM</a>
+              {{if eq .Status "active"}}
+                <button class="btn btn-sm btn-danger"
+                  hx-post="/ui/pki/certs/{{.ID}}/revoke"
+                  hx-confirm="Revoke certificate '{{.CommonName}}'?"
+                  hx-target="#pki-panel" hx-swap="outerHTML">Revoke</button>
+              {{end}}
+            </td>
+          </tr>
+          {{else}}
+          <tr><td colspan="7" class="muted">No certificates issued yet.</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{{end}}

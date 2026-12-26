@@ -1,0 +1,80 @@
+{{define "radius.tmpl"}}
+<div id="radius-panel">
+  <div class="page-header">
+    <div>
+      <h2>RADIUS Client &amp; RFC 5176 NAS Targets</h2>
+      <div class="page-sub">Native Go RFC 2865/2866/3579 RADIUS client + RFC 5176 DAS UDP listener + Multi-NAS disconnect fan-out.</div>
+    </div>
+    <a class="btn btn-sm btn-outline" href="/ui/setup" hx-get="/ui/setup" hx-target="#page-content" hx-push-url="true">Edit RADIUS Settings in Setup</a>
+  </div>
+
+  {{if .Message}}<div class="alert alert-ok">{{.Message}}</div>{{end}}
+  {{if .Error}}<div class="alert alert-error">{{.Error}}</div>{{end}}
+
+  <div class="grid-2 mb">
+    <div class="card">
+      <div class="card-head"><h3>RADIUS Client &amp; Local RFC 5176 DAS</h3></div>
+      <div class="kv-list">
+        <div class="kv-row"><span class="kv-k">RADIUS Client</span><span class="badge {{if .Config.Radius.Enabled}}badge-green{{end}}">{{if .Config.Radius.Enabled}}Enabled{{else}}Disabled{{end}}</span></div>
+        <div class="kv-row"><span class="kv-k">External Auth Server</span><span class="mono">{{.Config.Radius.Authentication.Server}}</span></div>
+        <div class="kv-row"><span class="kv-k">External Acct Server</span><span class="mono">{{.Config.Radius.Accounting.Server}}</span></div>
+        <div class="kv-row"><span class="kv-k">Local RFC 5176 DAS</span><span class="mono">{{if .Config.Radius.Disconnect.Enabled}}UDP {{.Config.Radius.Disconnect.ListenAddr}}{{else}}Disabled{{end}}</span></div>
+        <div class="kv-row"><span class="kv-k">NAS Identity</span><span class="mono">{{.Config.ServerInfo.Identifier}} ({{.Config.ServerInfo.IpAddress}})</span></div>
+        <div class="kv-row"><span class="kv-k">Auth Fan-out Chain</span><span>{{join .Config.AuthOrder " → "}}</span></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3>Live Test External RADIUS Access-Request</h3></div>
+      <form class="inline-form" hx-post="/ui/radius/test-auth" hx-target="#rad-test-box" hx-swap="innerHTML">
+        <input type="text" name="username" placeholder="Username" required>
+        <input type="password" name="password" placeholder="Password" required>
+        <button type="submit" class="btn btn-primary">Send Access-Request</button>
+      </form>
+      <div id="rad-test-box" class="mt"></div>
+    </div>
+  </div>
+
+  <div class="card mb">
+    <details>
+      <summary>+ Add Remote OpenVPN NAS Target (for RFC 5176 Disconnect Fan-out)</summary>
+      <form class="form-grid mt" hx-post="/ui/nas" hx-target="#radius-panel" hx-swap="outerHTML">
+        <label>NAS Name <input type="text" name="name" placeholder="ovpn-edge-02" required></label>
+        <label>IP Address <input type="text" name="ip_address" placeholder="10.10.10.125" required></label>
+        <label>RFC 5176 Shared Secret (encrypted in DB) <input type="password" name="secret" required></label>
+        <label>CoA / Disconnect Port <input type="number" name="coa_port" value="3799"></label>
+        <label class="full">Description <input type="text" name="description" placeholder="Secondary OpenVPN CE gateway"></label>
+        <div class="full actions"><button type="submit" class="btn btn-primary">Add NAS Target</button></div>
+      </form>
+    </details>
+  </div>
+
+  <div class="card">
+    <div class="card-head"><h3>Configured OpenVPN NAS Targets</h3></div>
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Name</th><th>IP Address</th><th>CoA/DM Port</th><th>Status</th><th>Description</th><th>Action</th></tr></thead>
+        <tbody>
+          {{range .NASList}}
+          <tr>
+            <td><strong>{{.Name}}</strong></td>
+            <td class="mono">{{.IPAddress}}</td>
+            <td class="mono">{{.CoAPort}}</td>
+            <td><span class="badge {{if .Enabled}}badge-green{{else}}badge-red{{end}}">{{if .Enabled}}Enabled{{else}}Disabled{{end}}</span></td>
+            <td class="muted">{{.Description}}</td>
+            <td>
+              <button class="btn btn-sm btn-danger"
+                hx-delete="/ui/nas/{{.ID}}"
+                hx-confirm="Remove NAS target '{{.Name}}'?"
+                hx-target="#radius-panel" hx-swap="outerHTML">Remove</button>
+            </td>
+          </tr>
+          {{else}}
+          <tr><td colspan="6" class="muted">No remote NAS targets added. Local RFC 5176 DAS is always targeted automatically.</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{{end}}

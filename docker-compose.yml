@@ -1,0 +1,44 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ovpn_radius}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-ovpn_radius}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ovpn_radius} -d ${POSTGRES_DB:-ovpn_radius}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  ovpn-radius:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080/tcp" # HTMX Portal + Setup UI (reverse-proxy behind TLS for remote access)
+      - "3799:3799/udp"           # RFC 5176 RADIUS Disconnect-Message Listener (DAS)
+    environment:
+      # ONLY 2 environment variables! All other config & encrypted secrets live in PostgreSQL.
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
+      MASTER_KEY: ${MASTER_KEY:?Set MASTER_KEY (openssl rand -hex 32) in .env}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    volumes:
+      - openvpn_pki:/etc/openvpn/pki
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  pgdata:
+  openvpn_pki:

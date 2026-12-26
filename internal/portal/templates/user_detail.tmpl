@@ -1,0 +1,257 @@
+{{define "user_detail.tmpl"}}
+<div id="user-detail-panel">
+  <div class="mb">
+    <a class="btn btn-sm btn-ghost" href="/ui/users" hx-get="/ui/users" hx-target="#page-content" hx-push-url="true">← Back to VPN Users</a>
+  </div>
+
+  <!-- Client Hero Banner -->
+  <div class="client-hero">
+    <div class="client-hero-id">
+      <span class="avatar avatar-lg">{{initials .User.Username}}</span>
+      <div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <h2 style="margin:0;font-size:20px;font-weight:600;letter-spacing:-0.025em">{{.User.Username}}</h2>
+          {{if eq .User.Status "active"}}<span class="badge badge-green"><span class="badge-dot"></span>VPN Enabled</span>
+          {{else if eq .User.Status "disabled"}}<span class="badge badge-amber"><span class="badge-dot"></span>VPN Disabled</span>
+          {{else if eq .User.Status "archived"}}<span class="badge badge-red"><span class="badge-dot"></span>Archived</span>
+          {{end}}
+          <span class="badge {{if eq .User.AuthSource "ldap"}}badge-blue{{end}}">{{.User.AuthSource}}</span>
+        </div>
+        <div class="page-sub">
+          {{if .User.FullName}}{{.User.FullName}}{{end}}{{if .User.Email}} · {{.User.Email}}{{end}} · Created {{fmtTime .User.CreatedAt}}
+        </div>
+      </div>
+    </div>
+
+    <div class="actions">
+      {{if eq .User.Status "active"}}
+        <button class="btn btn-warn"
+          hx-post="/ui/users/{{.User.ID}}/disable?from=detail"
+          hx-target="#user-detail-panel" hx-swap="outerHTML">Disable VPN</button>
+        <button class="btn btn-outline"
+          hx-post="/ui/users/{{.User.ID}}/disconnect?from=detail"
+          hx-target="#user-detail-panel" hx-swap="outerHTML">Disconnect All (RFC 5176)</button>
+        <button class="btn btn-danger"
+          hx-post="/ui/users/{{.User.ID}}/archive?from=detail"
+          hx-confirm="Archive '{{.User.Username}}' and disconnect all active VPN tunnels?"
+          hx-target="#user-detail-panel" hx-swap="outerHTML">Archive</button>
+      {{else}}
+        <button class="btn btn-success"
+          hx-post="/ui/users/{{.User.ID}}/activate?from=detail"
+          hx-target="#user-detail-panel" hx-swap="outerHTML">Enable VPN / Make Active</button>
+        {{if eq .User.Status "disabled"}}
+          <button class="btn btn-danger"
+            hx-post="/ui/users/{{.User.ID}}/archive?from=detail"
+            hx-confirm="Archive '{{.User.Username}}'?"
+            hx-target="#user-detail-panel" hx-swap="outerHTML">Archive</button>
+        {{end}}
+      {{end}}
+    </div>
+  </div>
+
+  {{if .Message}}<div class="alert alert-ok">{{.Message}}</div>{{end}}
+  {{if .Error}}<div class="alert alert-error">{{.Error}}</div>{{end}}
+
+  <!-- Client Summary Metrics -->
+  <div class="stats-grid">
+    <div class="stat-card">
+      <div class="stat-top"><span class="stat-label">VPN Access</span></div>
+      <div class="stat-value" style="font-size:20px">{{if eq .User.Status "active"}}Enabled{{else if eq .User.Status "disabled"}}Disabled{{else}}Archived{{end}}</div>
+      <div class="stat-sub">Static IP: <span class="mono">{{if .User.FramedIP}}{{.User.FramedIP}}{{else}}Pool{{end}}</span></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-top"><span class="stat-label">Active Tunnels</span></div>
+      <div class="stat-value">{{len .ActiveSessions}}</div>
+      <div class="stat-sub">Max sessions: {{if .User.MaxSessions}}{{.User.MaxSessions}}{{else}}Unlimited{{end}}</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-top"><span class="stat-label">Certificates</span></div>
+      <div class="stat-value">{{len .Certs}}</div>
+      <div class="stat-sub">PQC &amp; OpenVPN profiles</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-top"><span class="stat-label">Client Traffic</span></div>
+      <div class="stat-value" style="font-size:22px">{{fmtBytes (add64 .TotalIn .TotalOut)}}</div>
+      <div class="stat-sub">↓ {{fmtBytes .TotalIn}} · ↑ {{fmtBytes .TotalOut}}</div>
+    </div>
+  </div>
+
+  <!-- Live Active Sessions for this Client -->
+  <div class="card mb">
+    <div class="card-head">
+      <div>
+        <h3>Active VPN Sessions</h3>
+        <div class="card-desc">Live OpenVPN tunnels for {{.User.Username}} with confirmed RFC 5176 termination</div>
+      </div>
+      <button class="btn btn-sm btn-outline" hx-get="/ui/users/{{.User.ID}}" hx-target="#user-detail-panel" hx-swap="outerHTML">Refresh</button>
+    </div>
+    <div class="table-wrap">
+      <table class="table">
+        <thead>
+          <tr><th>Acct-Session-Id</th><th>VPN IP</th><th>Real Client IP</th><th>NAS</th><th>Started</th><th>Traffic (In / Out)</th><th>Action</th></tr>
+        </thead>
+        <tbody>
+          {{range .ActiveSessions}}
+          <tr>
+            <td class="mono">{{shortID .AcctSessionID 16}}</td>
+            <td><span class="mono-pill">{{if .FramedIP}}{{.FramedIP}}{{else}}-{{end}}</span></td>
+            <td class="mono muted">{{if .CallingStationID}}{{.CallingStationID}}{{else}}{{.ClientID}}{{end}}</td>
+            <td class="mono">{{if .NASIdentifier}}{{.NASIdentifier}}{{else}}{{.NASIP}}{{end}}</td>
+            <td class="muted">{{fmtTime .StartTime}}</td>
+            <td>↓ {{fmtBytes .InputOctets}} / ↑ {{fmtBytes .OutputOctets}}</td>
+            <td>
+              <button class="btn btn-sm btn-danger"
+                hx-post="/ui/sessions/disconnect"
+                hx-vals='{{toJSON "acct_session_id" .AcctSessionID "username" .Username "framed_ip" .FramedIP "from" "user_detail" "user_id" $.User.ID}}'
+                hx-target="#user-detail-panel" hx-swap="outerHTML">Disconnect (RFC 5176)</button>
+            </td>
+          </tr>
+          {{else}}
+          <tr><td colspan="7" class="muted">Client has no active VPN tunnel right now.</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="grid-2 mb">
+    <!-- Editable Client Settings & VPN Policy -->
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h3>Client Profile &amp; VPN Policy</h3>
+          <div class="card-desc">Static IP assignment, session limits, and timeouts</div>
+        </div>
+      </div>
+      <form class="form-grid" hx-post="/ui/users/{{.User.ID}}/update" hx-target="#user-detail-panel" hx-swap="outerHTML">
+        <label>Full Name <input type="text" name="full_name" value="{{.User.FullName}}"></label>
+        <label>Email <input type="email" name="email" value="{{.User.Email}}"></label>
+        <label>Auth Source
+          <select name="auth_source">
+            <option value="local" {{if eq .User.AuthSource "local"}}selected{{end}}>Local (PostgreSQL)</option>
+            <option value="ldap" {{if eq .User.AuthSource "ldap"}}selected{{end}}>LDAP / AD / OpenLDAP</option>
+          </select>
+        </label>
+        <label>Reset Password (local) <input type="password" name="password" placeholder="Leave blank to keep"></label>
+        <label>Static VPN IP (Framed-IP) <input type="text" name="framed_ip" value="{{.User.FramedIP}}" placeholder="10.8.0.50"></label>
+        <label>Class / Group Tag <input type="text" name="class_name" value="{{.User.ClassName}}"></label>
+        <label>Session Timeout (sec) <input type="number" name="session_timeout" value="{{.User.SessionTimeout}}"></label>
+        <label>Idle Timeout (sec) <input type="number" name="idle_timeout" value="{{.User.IdleTimeout}}"></label>
+        <label>Max Simultaneous Sessions <input type="number" name="max_sessions" value="{{.User.MaxSessions}}"></label>
+        <label>Notes <input type="text" name="notes" value="{{.User.Notes}}"></label>
+        <div class="full actions">
+          <button type="submit" class="btn btn-primary">Save Client Policy</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Client PQC Certificates & .ovpn Download -->
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h3>Client PQC Certificates &amp; <span class="mono">.ovpn</span></h3>
+          <div class="card-desc">Issue FIPS 204 ML-DSA / FIPS 205 SLH-DSA certs and download profiles</div>
+        </div>
+      </div>
+      <form class="inline-form mb" hx-post="/ui/users/{{.User.ID}}/issue-cert" hx-target="#user-detail-panel" hx-swap="outerHTML">
+        <select name="algorithm">
+          <option value="">Same as CA (ML-DSA-65 PQC)</option>
+          <option value="ML-DSA-65">ML-DSA-65 (NIST FIPS 204 PQC)</option>
+          <option value="ML-DSA-87">ML-DSA-87 (NIST FIPS 204 Level 5)</option>
+          <option value="ML-DSA-44">ML-DSA-44 (NIST FIPS 204 Compact)</option>
+          <option value="SLH-DSA-SHA2-128s">SLH-DSA-SHA2-128s (FIPS 205)</option>
+          <option value="ED25519">Ed25519 (Classical Fallback)</option>
+        </select>
+        <button type="submit" class="btn btn-primary">+ Issue PQC Cert</button>
+      </form>
+      <div class="table-wrap">
+        <table class="table">
+          <thead><tr><th>Algorithm</th><th>Expires</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody>
+            {{range .Certs}}
+            <tr>
+              <td><span class="badge {{if isPQC .Algorithm}}badge-purple{{end}}">{{.Algorithm}}</span></td>
+              <td class="muted">{{fmtTime .ValidTo}}</td>
+              <td><span class="badge {{if eq .Status "active"}}badge-green{{else}}badge-red{{end}}"><span class="badge-dot"></span>{{.Status}}</span></td>
+              <td class="actions">
+                {{if eq .Status "active"}}
+                  <a class="btn btn-sm btn-primary" href="/api/pki/certs/{{.ID}}/ovpn">.ovpn</a>
+                  <button class="btn btn-sm btn-danger"
+                    hx-post="/ui/users/{{$.User.ID}}/revoke-cert/{{.ID}}"
+                    hx-confirm="Revoke this client certificate?"
+                    hx-target="#user-detail-panel" hx-swap="outerHTML">Revoke</button>
+                {{else}}
+                  <span class="muted">Revoked</span>
+                {{end}}
+              </td>
+            </tr>
+            {{else}}
+            <tr><td colspan="4" class="muted">No certificates issued for this client yet.</td></tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Client Session History & Auth Logs (Full-Width Clean Tables) -->
+  <div class="card mb">
+    <div class="card-head">
+      <div>
+        <h3>Connection History (RADIUS Accounting)</h3>
+        <div class="card-desc">Correlated Accounting Start, Interim-Update, and Stop records</div>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Started</th><th>Acct-Session-Id</th><th>VPN IP</th><th>Real IP</th><th>Traffic (In / Out)</th><th>Duration</th><th>Status / Terminate Cause</th></tr></thead>
+        <tbody>
+          {{range .History}}
+          <tr>
+            <td class="muted">{{fmtTime .StartTime}}</td>
+            <td class="mono">{{shortID .AcctSessionID 16}}</td>
+            <td><span class="mono-pill">{{if .FramedIP}}{{.FramedIP}}{{else}}-{{end}}</span></td>
+            <td class="mono muted">{{if .CallingStationID}}{{.CallingStationID}}{{else}}-{{end}}</td>
+            <td>↓ {{fmtBytes .InputOctets}} / ↑ {{fmtBytes .OutputOctets}}</td>
+            <td class="mono">{{.SessionTime}}s</td>
+            <td>
+              <span class="badge {{if eq .Status "active"}}badge-green{{end}}">{{.Status}}</span>
+              {{if .TerminateCause}}<span class="muted" style="font-size:11.5px;margin-left:4px">{{.TerminateCause}}</span>{{end}}
+            </td>
+          </tr>
+          {{else}}
+          <tr><td colspan="7" class="muted">No session history yet.</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <h3>Client Authentication Logs</h3>
+        <div class="card-desc">Safe access decisions for {{.User.Username}}</div>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Time</th><th>Source</th><th>Client IP</th><th>Reply</th><th>Reason</th></tr></thead>
+        <tbody>
+          {{range .AuthLogs}}
+          <tr>
+            <td class="muted">{{fmtTime .CreatedAt}}</td>
+            <td><span class="badge">{{.AuthSource}}</span></td>
+            <td class="mono muted">{{if .CallingStationID}}{{.CallingStationID}}{{else}}-{{end}}</td>
+            <td><span class="badge {{if eq .Reply "Access-Accept"}}badge-green{{else}}badge-red{{end}}"><span class="badge-dot"></span>{{.Reply}}</span></td>
+            <td class="muted">{{.Reason}}</td>
+          </tr>
+          {{else}}
+          <tr><td colspan="5" class="muted">No auth logs for this client yet.</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{{end}}

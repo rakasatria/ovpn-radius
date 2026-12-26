@@ -1,0 +1,32 @@
+# OpenVPN Community Edition Client Profile (Post-Quantum Ready)
+# Or download automatically from the Portal UI: PQC Certificates -> Download .ovpn
+client
+dev tun
+proto udp
+remote vpn.example.com 1194
+resolv-retry infinite
+nobind
+persist-key
+persist-tun
+remote-cert-tls server
+auth-user-pass
+
+# Post-Quantum TLS 1.3 Hybrid Key Exchange & 256-bit AEAD
+tls-version-min 1.3
+tls-groups X25519MLKEM768:SecP256r1MLKEM768:X25519:prime256v1
+data-ciphers AES-256-GCM:CHACHA20-POLY1305
+auth SHA512
+verb 3
+
+<ca>
+# Paste PQC Root CA (ML-DSA-65)
+</ca>
+<cert>
+# Paste Client PQC Certificate (ML-DSA-65)
+</cert>
+<key>
+# Paste Client Private Key
+</key>
+<tls-crypt>
+# Paste 2048-bit OpenVPN Static Key (quantum-resistant control channel wrap)
+</tls-crypt>

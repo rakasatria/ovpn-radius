@@ -1,0 +1,52 @@
+# OpenVPN 2.x (latest) Community Edition Server Configuration
+# Supports Post-Quantum Cryptography (PQC) Certificates (ML-DSA-65) & Hybrid TLS 1.3 (X25519MLKEM768)
+# Plus Non-Blocking Deferred RADIUS (Push MFA phone_wait / CRV1), RFC 5176 Disconnect-Message, and LDAP/AD/OpenLDAP Client
+
+port 1194
+proto udp
+dev tun
+topology subnet
+server 10.8.0.0 255.255.255.0
+ifconfig-pool-persist /var/log/openvpn/ipp.txt
+
+# Post-Quantum PKI (exported from ovpn-radius Portal or CLI: `ovpn-radius pki export`)
+ca /etc/openvpn/pki/ca.crt
+cert /etc/openvpn/pki/server.crt
+key /etc/openvpn/pki/server.key
+dh none
+tls-crypt /etc/openvpn/pki/tls-crypt.key
+crl-verify /etc/openvpn/pki/crl.pem
+remote-cert-tls client
+
+# Post-Quantum Hybrid TLS 1.3 Key Exchange (OpenVPN 2.x latest with OpenSSL 3.5+)
+tls-version-min 1.3
+tls-groups X25519MLKEM768:SecP256r1MLKEM768:X25519:prime256v1
+data-ciphers AES-256-GCM:CHACHA20-POLY1305
+auth SHA512
+
+# Single-Binary OpenVPN Plugin Hooks (reads ONLY DATABASE_URL & MASTER_KEY from /etc/openvpn/plugin/env)
+# Deferred auth exits 2 immediately so 60s push MFA phone_wait approvals never block other users
+script-security 2
+tmp-dir /run/openvpn/tmp
+hand-window 70
+auth-user-pass-verify "/usr/local/bin/ovpn-radius auth" via-file
+client-connect "/usr/local/bin/ovpn-radius acct"
+client-disconnect "/usr/local/bin/ovpn-radius stop"
+
+# OpenVPN Management Interface (Restricted Unix Socket for RFC 5176 Disconnect, Session-Timeout & Interim Accounting)
+management /run/openvpn/server.sock unix
+management-client-group ovpnradius
+# Or password-protected localhost TCP:
+# management 127.0.0.1 7505 /etc/openvpn/mgmt.pwd
+
+user openvpn
+group ovpnradius
+push "redirect-gateway def1 bypass-dhcp"
+push "dhcp-option DNS 1.1.1.1"
+push "dhcp-option DNS 8.8.8.8"
+keepalive 10 120
+reneg-sec 3600
+persist-key
+persist-tun
+status /var/log/openvpn/openvpn-status.log 3
+verb 3

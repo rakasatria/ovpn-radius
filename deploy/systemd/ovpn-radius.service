@@ -1,0 +1,41 @@
+[Unit]
+Description=OpenVPN 2.x RADIUS Client, RFC 5176 DAS, LDAP/AD Client, PQC PKI & HTMX Portal
+Documentation=https://github.com/rakasatria/ovpn-radius
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ovpnradius
+Group=ovpnradius
+UMask=0077
+EnvironmentFile=/etc/openvpn/plugin/env
+ExecStart=/usr/local/bin/ovpn-radius serve
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65535
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+TemporaryFileSystem=/tmp:rw,noexec,nosuid,nodev,size=64M
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+ReadWritePaths=/etc/openvpn/pki
+
+[Install]
+WantedBy=multi-user.target

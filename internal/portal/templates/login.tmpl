@@ -1,0 +1,40 @@
+{{define "login.tmpl"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sign In · ovpn-radius</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="center-wrap">
+    <div class="login-card">
+      <div class="brand-lg">
+        <span class="brand-mark brand-mark-lg" aria-hidden="true">
+          <svg class="icon icon-lg" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+        </span>
+        <div>
+          <h1>ovpn-radius Portal</h1>
+          <p>OpenVPN 2.x · RADIUS RFC 5176 · LDAP/AD · PQC PKI</p>
+        </div>
+      </div>
+
+      {{if .Error}}<div class="alert alert-error">{{.Error}}</div>{{end}}
+
+      <form method="post" action="/login">
+        <label>Admin Username
+          <input type="text" name="username" value="{{.Username}}" required autocomplete="username" placeholder="admin">
+        </label>
+        <label>Password
+          <input type="password" name="password" required autocomplete="current-password" placeholder="••••••••••••">
+        </label>
+        <button type="submit" class="btn btn-primary btn-full">Sign in to Portal</button>
+      </form>
+
+      <div class="mt" style="display:flex;justify-content:center">
+        <span class="badge"><span class="badge-dot"></span>Encrypted in PostgreSQL · AES-256-GCM</span>
+      </div>
+    </div>
+  </div>
+</body>
+</html>{{end}}

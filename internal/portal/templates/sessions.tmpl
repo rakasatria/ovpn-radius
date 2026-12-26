@@ -1,0 +1,74 @@
+{{define "sessions.tmpl"}}
+<div id="sessions-panel">
+  <div class="page-header">
+    <div>
+      <h2>Sessions &amp; RFC 5176 Disconnect</h2>
+      <div class="page-sub">Live OpenVPN 2.x sessions with confirmed RFC 5176 Disconnect-Request across local &amp; remote NAS nodes.</div>
+    </div>
+    <div class="actions">
+      <div class="pill-bar">
+        <button class="pill {{if eq .StatusFilter "active"}}active{{end}}" hx-get="/ui/sessions?status=active" hx-target="#sessions-panel" hx-swap="outerHTML">Active Only</button>
+        <button class="pill {{if eq .StatusFilter ""}}active{{end}}" hx-get="/ui/sessions?status=" hx-target="#sessions-panel" hx-swap="outerHTML">All Sessions</button>
+        <button class="pill {{if eq .StatusFilter "stopped"}}active{{end}}" hx-get="/ui/sessions?status=stopped" hx-target="#sessions-panel" hx-swap="outerHTML">History</button>
+      </div>
+      <button class="btn btn-sm btn-outline" hx-get="/ui/sessions?status={{urlquery .StatusFilter}}" hx-target="#sessions-panel" hx-swap="outerHTML">Refresh</button>
+    </div>
+  </div>
+
+  {{if .Message}}<div class="alert alert-ok">{{.Message}}</div>{{end}}
+  {{if .Error}}<div class="alert alert-error">{{.Error}}</div>{{end}}
+
+  <div class="card mb">
+    <div class="card-head"><h3>Manual RFC 5176 Disconnect-Request (Multi-NAS Fan-out)</h3></div>
+    <form class="inline-form" hx-post="/ui/sessions/disconnect" hx-target="#sessions-panel" hx-swap="outerHTML">
+      <input type="hidden" name="status_filter" value="{{.StatusFilter}}">
+      <input type="text" name="username" placeholder="User-Name">
+      <input type="text" name="acct_session_id" placeholder="Acct-Session-Id">
+      <input type="text" name="framed_ip" placeholder="Framed-IP-Address">
+      <button type="submit" class="btn btn-danger">Send Disconnect-Request (UDP 3799)</button>
+    </form>
+    {{if .DisconnectJSON}}<pre class="code-box">{{.DisconnectJSON}}</pre>{{end}}
+  </div>
+
+  <div class="card">
+    <div class="table-wrap">
+      <table class="table">
+        <thead>
+          <tr>
+            <th>Username</th><th>Acct-Session-Id</th><th>VPN IP</th><th>Client IP</th>
+            <th>Source</th><th>Traffic (In / Out)</th><th>Status</th><th>Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Sessions}}
+          <tr>
+            <td><strong>{{.Username}}</strong></td>
+            <td class="mono">{{shortID .AcctSessionID 14}}</td>
+            <td><span class="mono-pill">{{if .FramedIP}}{{.FramedIP}}{{else}}-{{end}}</span></td>
+            <td class="mono muted">{{if .CallingStationID}}{{.CallingStationID}}{{else}}{{.ClientID}}{{end}}</td>
+            <td><span class="badge">{{.AuthSource}}</span></td>
+            <td>↓ {{fmtBytes .InputOctets}} / ↑ {{fmtBytes .OutputOctets}}</td>
+            <td>
+              <span class="badge {{if eq .Status "active"}}badge-green{{end}}">{{if eq .Status "active"}}<span class="badge-dot"></span>{{end}}{{.Status}}</span>
+              {{if .TerminateCause}}<span class="muted" style="font-size:11px"> {{.TerminateCause}}</span>{{end}}
+            </td>
+            <td>
+              {{if or (eq .Status "active") (eq .Status "authenticating")}}
+                <button class="btn btn-sm btn-danger"
+                  hx-post="/ui/sessions/disconnect"
+                  hx-vals='{{toJSON "acct_session_id" .AcctSessionID "username" .Username "framed_ip" .FramedIP "status_filter" $.StatusFilter}}'
+                  hx-target="#sessions-panel" hx-swap="outerHTML">Disconnect (RFC 5176)</button>
+              {{else}}
+                <span class="muted">{{fmtTimePtr .StopTime}}</span>
+              {{end}}
+            </td>
+          </tr>
+          {{else}}
+          <tr><td colspan="8" class="muted">No sessions found.</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{{end}}

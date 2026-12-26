@@ -1,0 +1,78 @@
+{{define "ldap.tmpl"}}
+<div id="ldap-panel">
+  <div class="page-header">
+    <div>
+      <h2>LDAP / Active Directory / OpenLDAP Client</h2>
+      <div class="page-sub">LDAPS / StartTLS with PQC hybrid X25519MLKEM768 key exchange. Bind password encrypted at rest with MASTER_KEY.</div>
+    </div>
+    <div class="actions">
+      <button type="button" class="btn btn-sm btn-outline" data-preset-ldap="openldap">OpenLDAP Preset</button>
+      <button type="button" class="btn btn-sm btn-outline" data-preset-ldap="ad">Active Directory Preset</button>
+    </div>
+  </div>
+
+  {{if .Message}}<div class="alert alert-ok">{{.Message}}</div>{{end}}
+  {{if .Error}}<div class="alert alert-error">{{.Error}}</div>{{end}}
+
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-head"><h3>Directory Connection Settings</h3></div>
+      <form id="ldap-settings-form" class="form-grid" hx-post="/ui/ldap/save" hx-target="#ldap-panel" hx-swap="outerHTML">
+        <label class="checkbox-row full"><input type="checkbox" name="enabled" {{if .LDAP.Enabled}}checked{{end}}> Enable LDAP / AD / OpenLDAP Authentication</label>
+        <label>Directory Type
+          <select id="ldap-type" name="directory_type">
+            <option value="openldap" {{if eq .LDAP.DirectoryType "openldap"}}selected{{end}}>OpenLDAP</option>
+            <option value="ad" {{if eq .LDAP.DirectoryType "ad"}}selected{{end}}>Active Directory (AD)</option>
+            <option value="generic" {{if eq .LDAP.DirectoryType "generic"}}selected{{end}}>Generic LDAP</option>
+          </select>
+        </label>
+        <label>Server URL <input id="ldap-url" type="text" name="url" value="{{.LDAP.URL}}" placeholder="ldaps://ldap.example.com:636"></label>
+        <label>Base DN <input id="ldap-base-dn" type="text" name="base_dn" value="{{.LDAP.BaseDN}}" placeholder="ou=users,dc=example,dc=com"></label>
+        <label>AD Domain (UPN) <input id="ldap-domain" type="text" name="domain" value="{{.LDAP.Domain}}" placeholder="corp.example.com"></label>
+        <label>Service Bind DN <input id="ldap-bind-dn" type="text" name="bind_dn" value="{{.LDAP.BindDN}}" placeholder="cn=admin,dc=example,dc=com"></label>
+        <label><span class="label-row"><span>Bind Password</span>{{if .HasBindPass}}<span class="badge badge-green">Encrypted</span>{{end}}</span>
+          <input type="password" name="bind_password" placeholder="Leave blank to keep stored password">
+        </label>
+        <label class="full">User Search Filter <input id="ldap-user-filter" type="text" name="user_filter" value="{{.LDAP.UserFilter}}"></label>
+        <label class="full">Required Group DN (Optional VPN group) <input id="ldap-group-dn" type="text" name="group_dn" value="{{.LDAP.GroupDN}}"></label>
+        <label>Username Attr <input id="ldap-attr-user" type="text" name="attr_username" value="{{.LDAP.AttrUsername}}"></label>
+        <label>Full Name Attr <input id="ldap-attr-name" type="text" name="attr_full_name" value="{{.LDAP.AttrFullName}}"></label>
+        <label>Email Attr <input id="ldap-attr-email" type="text" name="attr_email" value="{{.LDAP.AttrEmail}}"></label>
+        <label>Timeout (sec) <input type="number" name="timeout_seconds" value="{{.LDAP.TimeoutSeconds}}"></label>
+        <label class="checkbox-row"><input type="checkbox" name="starttls" {{if .LDAP.StartTLS}}checked{{end}}> StartTLS</label>
+        <label class="checkbox-row"><input type="checkbox" name="insecure_skip_verify" {{if .LDAP.InsecureSkipVerify}}checked{{end}}> Skip TLS Verify</label>
+        <label class="checkbox-row"><input id="ldap-nested" type="checkbox" name="nested_groups" {{if .LDAP.NestedGroups}}checked{{end}}> AD Nested Groups</label>
+        <label class="checkbox-row"><input type="checkbox" name="auto_provision" {{if .LDAP.AutoProvision}}checked{{end}}> Auto-Provision Users</label>
+        <div class="full actions">
+          <button type="submit" class="btn btn-primary">Save to PostgreSQL</button>
+          <button type="button" class="btn" hx-post="/ui/ldap/test" hx-include="#ldap-settings-form" hx-target="#ldap-test-box" hx-swap="innerHTML">Test Connection</button>
+        </div>
+      </form>
+      <div id="ldap-test-box" class="mt"></div>
+    </div>
+
+    <div class="stack">
+      <div class="card">
+        <div class="card-head"><h3>Test Directory User Authentication</h3></div>
+        <form class="inline-form" hx-post="/ui/ldap/test-auth" hx-target="#ldap-auth-box" hx-swap="innerHTML">
+          <input type="text" name="username" placeholder="Username" required>
+          <input type="password" name="password" placeholder="Password" required>
+          <button type="submit" class="btn btn-primary">Test Auth</button>
+        </form>
+        <div id="ldap-auth-box" class="mt"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h3>Search &amp; Import Directory Users</h3></div>
+        <form class="inline-form" hx-get="/ui/ldap/search" hx-target="#ldap-search-box" hx-swap="innerHTML">
+          <input type="text" name="q" placeholder="Search uid / sAMAccountName / mail...">
+          <button type="submit" class="btn">Search Directory</button>
+        </form>
+        <div id="ldap-search-box" class="mt">
+          <p class="muted" style="font-size:12.5px">Search OpenLDAP or Active Directory to import users with one click.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{{end}}

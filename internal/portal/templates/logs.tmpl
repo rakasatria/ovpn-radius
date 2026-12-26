@@ -1,0 +1,46 @@
+{{define "logs.tmpl"}}
+<div id="logs-panel">
+  <div class="page-header">
+    <div>
+      <h2>Auth Audit Logs &amp; OpenVPN 2.x Server Config</h2>
+      <div class="page-sub">Ready-to-use OpenVPN 2.x Community Edition PQC configuration and zero-secret audit stream.</div>
+    </div>
+    <button class="btn btn-sm btn-outline" hx-get="/ui/logs?q={{urlquery .Query}}" hx-target="#logs-panel" hx-swap="outerHTML">Refresh</button>
+  </div>
+
+  <div class="card mb">
+    <div class="card-head">
+      <h3>Ready-to-Use OpenVPN 2.x Community Edition PQC <span class="mono">server.conf</span></h3>
+      <button type="button" class="btn btn-sm" data-copy-target="ovpn-conf-pre">Copy Config</button>
+    </div>
+    <pre id="ovpn-conf-pre" class="code-box">{{.ServerConf}}</pre>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h3>Authentication Audit Log</h3>
+      <input type="search" name="q" value="{{.Query}}" class="input-sm" placeholder="Filter username..."
+        hx-get="/ui/logs" hx-trigger="keyup delay:300ms" hx-target="#logs-panel" hx-swap="outerHTML">
+    </div>
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>Time</th><th>Username</th><th>Source</th><th>Client IP</th><th>Reply</th><th>Reason</th></tr></thead>
+        <tbody>
+          {{range .Logs}}
+          <tr>
+            <td class="muted">{{fmtTime .CreatedAt}}</td>
+            <td><strong>{{.Username}}</strong></td>
+            <td><span class="badge">{{.AuthSource}}</span></td>
+            <td class="mono">{{if .CallingStationID}}{{.CallingStationID}}{{else}}-{{end}}</td>
+            <td><span class="badge {{if eq .Reply "Access-Accept"}}badge-green{{else}}badge-red{{end}}">{{.Reply}}</span></td>
+            <td class="muted">{{.Reason}}</td>
+          </tr>
+          {{else}}
+          <tr><td colspan="6" class="muted">No authentication logs recorded yet.</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{{end}}

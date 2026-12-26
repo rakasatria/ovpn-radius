@@ -1,0 +1,131 @@
+{{define "users.tmpl"}}
+<div id="users-panel">
+  <div class="page-header">
+    <div>
+      <h2>VPN Users</h2>
+      <div class="page-sub">Enable, disable, or archive VPN access with immediate RFC 5176 disconnect — reactivate archived users anytime.</div>
+    </div>
+    <div class="actions">
+      <input type="search" name="q" value="{{.Query}}" class="input-sm" placeholder="Filter username, name, IP..."
+        hx-get="/ui/users?status={{urlquery .StatusFilter}}" hx-trigger="keyup delay:300ms" hx-target="#users-panel" hx-swap="outerHTML">
+    </div>
+  </div>
+
+  {{if .Message}}<div class="alert alert-ok">{{.Message}}</div>{{end}}
+  {{if .Error}}<div class="alert alert-error">{{.Error}}</div>{{end}}
+
+  <div class="card mb">
+    <details {{if .OpenCreate}}open{{end}}>
+      <summary>+ Add New VPN User</summary>
+      <form class="form-grid mt" hx-post="/ui/users" hx-target="#users-panel" hx-swap="outerHTML">
+        <input type="hidden" name="status_filter" value="{{.StatusFilter}}">
+        <label>Username <input type="text" name="username" required placeholder="alice"></label>
+        <label>Auth Source
+          <select name="auth_source">
+            <option value="local">Local (PostgreSQL)</option>
+            <option value="ldap">LDAP / AD / OpenLDAP</option>
+          </select>
+        </label>
+        <label>Password (local users) <input type="password" name="password" placeholder="Required for local user"></label>
+        <label>Full Name <input type="text" name="full_name" placeholder="Alice Tan"></label>
+        <label>Email <input type="email" name="email" placeholder="alice@example.com"></label>
+        <label>Static VPN IP (Framed-IP) <input type="text" name="framed_ip" placeholder="10.8.0.50"></label>
+        <label>Session Timeout (sec) <input type="number" name="session_timeout" value="0"></label>
+        <label>Max Simultaneous Sessions <input type="number" name="max_sessions" value="1"></label>
+        <label>Class / Group Tag <input type="text" name="class_name" placeholder="engineering"></label>
+        <label>Notes <input type="text" name="notes" placeholder="Optional notes"></label>
+        <div class="full actions">
+          <button type="submit" class="btn btn-primary">Create User</button>
+        </div>
+      </form>
+    </details>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div class="pill-bar" role="tablist">
+        <button class="pill {{if or (eq .StatusFilter "") (eq .StatusFilter "non_archived")}}active{{end}}"
+          hx-get="/ui/users?status=non_archived" hx-target="#users-panel" hx-swap="outerHTML">Active &amp; Disabled</button>
+        <button class="pill {{if eq .StatusFilter "active"}}active{{end}}"
+          hx-get="/ui/users?status=active" hx-target="#users-panel" hx-swap="outerHTML">Active Only</button>
+        <button class="pill {{if eq .StatusFilter "disabled"}}active{{end}}"
+          hx-get="/ui/users?status=disabled" hx-target="#users-panel" hx-swap="outerHTML">Disabled</button>
+        <button class="pill {{if eq .StatusFilter "archived"}}active{{end}}"
+          hx-get="/ui/users?status=archived" hx-target="#users-panel" hx-swap="outerHTML">Archived</button>
+        <button class="pill {{if eq .StatusFilter "all"}}active{{end}}"
+          hx-get="/ui/users?status=all" hx-target="#users-panel" hx-swap="outerHTML">All Users</button>
+      </div>
+      <span class="badge">{{len .Users}} user(s)</span>
+    </div>
+
+    <div class="table-wrap">
+      <table class="table">
+        <thead>
+          <tr>
+            <th>User</th><th>Source</th><th>Full Name</th><th>Static IP</th>
+            <th>Limits</th><th>Status</th><th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Users}}
+          <tr>
+            <td>
+              <div style="display:flex;align-items:center;gap:10px">
+                <span class="avatar">{{initials .Username}}</span>
+                <div>
+                  <a href="/ui/users/{{.ID}}" hx-get="/ui/users/{{.ID}}" hx-target="#page-content" hx-push-url="true"><strong>{{.Username}}</strong></a>
+                  {{if .Email}}<div class="muted" style="font-size:11.5px">{{.Email}}</div>{{end}}
+                </div>
+              </div>
+            </td>
+            <td><span class="badge {{if eq .AuthSource "ldap"}}badge-blue{{end}}">{{.AuthSource}}</span></td>
+            <td>{{if .FullName}}{{.FullName}}{{else}}<span class="muted">-</span>{{end}}</td>
+            <td>{{if .FramedIP}}<span class="mono-pill">{{.FramedIP}}</span>{{else}}<span class="muted">Pool</span>{{end}}</td>
+            <td class="muted">{{if .MaxSessions}}Max {{.MaxSessions}}{{else}}∞{{end}}{{if .SessionTimeout}} · {{.SessionTimeout}}s{{end}}</td>
+            <td>
+              {{if eq .Status "active"}}<span class="badge badge-green"><span class="badge-dot"></span>Active</span>
+              {{else if eq .Status "disabled"}}<span class="badge badge-amber"><span class="badge-dot"></span>Disabled</span>
+              {{else if eq .Status "archived"}}<span class="badge badge-red"><span class="badge-dot"></span>Archived</span>
+              {{end}}
+            </td>
+            <td class="actions">
+              <a class="btn btn-sm btn-outline" href="/ui/users/{{.ID}}" hx-get="/ui/users/{{.ID}}" hx-target="#page-content" hx-push-url="true">Details</a>
+              {{if eq .Status "active"}}
+                <button class="btn btn-sm btn-warn"
+                  hx-post="/ui/users/{{.ID}}/disable?status={{urlquery $.StatusFilter}}"
+                  hx-target="#users-panel" hx-swap="outerHTML">Disable</button>
+                <button class="btn btn-sm btn-danger"
+                  hx-post="/ui/users/{{.ID}}/archive?status={{urlquery $.StatusFilter}}"
+                  hx-confirm="Archive user '{{.Username}}' and disconnect active sessions?"
+                  hx-target="#users-panel" hx-swap="outerHTML">Archive</button>
+                <button class="btn btn-sm btn-outline"
+                  hx-post="/ui/users/{{.ID}}/disconnect?status={{urlquery $.StatusFilter}}"
+                  hx-target="#users-panel" hx-swap="outerHTML">Kick</button>
+              {{else if eq .Status "disabled"}}
+                <button class="btn btn-sm btn-success"
+                  hx-post="/ui/users/{{.ID}}/activate?status={{urlquery $.StatusFilter}}"
+                  hx-target="#users-panel" hx-swap="outerHTML">Enable VPN</button>
+                <button class="btn btn-sm btn-danger"
+                  hx-post="/ui/users/{{.ID}}/archive?status={{urlquery $.StatusFilter}}"
+                  hx-confirm="Archive user '{{.Username}}'?"
+                  hx-target="#users-panel" hx-swap="outerHTML">Archive</button>
+              {{else}}
+                <button class="btn btn-sm btn-success"
+                  hx-post="/ui/users/{{.ID}}/activate?status={{urlquery $.StatusFilter}}"
+                  hx-target="#users-panel" hx-swap="outerHTML">Make Active Again</button>
+                <button class="btn btn-sm btn-ghost"
+                  hx-delete="/ui/users/{{.ID}}?status={{urlquery $.StatusFilter}}"
+                  hx-confirm="Permanently delete archived user '{{.Username}}'?"
+                  hx-target="#users-panel" hx-swap="outerHTML">Delete</button>
+              {{end}}
+            </td>
+          </tr>
+          {{else}}
+          <tr><td colspan="7" class="muted">No users found for this filter.</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{{end}}
