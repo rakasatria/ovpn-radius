@@ -471,6 +471,7 @@ func TestRFC5176DASRequiresPositiveClosureEvidence(t *testing.T) {
 		config.RadiusDASConfig{Enabled: true, Secret: secret, AllowedClients: []string{"127.0.0.1"}, ReplayWindowSeconds: 300, RequireMessageAuthenticator: true},
 		srvInfo, st, killer, radClient,
 	)
+	das.SetClosureVerifyPolicy(3, 15*time.Millisecond)
 	go das.Serve(dasConn)
 	defer das.Shutdown(context.Background())
 	dasAddr := dasConn.LocalAddr().String()

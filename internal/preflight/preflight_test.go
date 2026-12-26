@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"gss.co.id/ovpn-radius/internal/config"
@@ -45,6 +46,9 @@ func TestRunPreflightChecksTmpDirEnvAndUnixSocket(t *testing.T) {
 	// 1. World-readable env file -> WARN
 	envPath := filepath.Join(dir, "env")
 	if err := os.WriteFile(envPath, []byte("DATABASE_URL=postgres://x\nMASTER_KEY=y\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(envPath, 0644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -99,4 +103,10 @@ func TestRunPreflightChecksTmpDirEnvAndUnixSocket(t *testing.T) {
 			t.Fatalf("expected OK for 0640 env file, got %+v", c)
 		}
 	}
+}
+
+func TestRunPreflightChecksUnderUmask077(t *testing.T) {
+	oldMask := syscall.Umask(0077)
+	defer syscall.Umask(oldMask)
+	TestRunPreflightChecksTmpDirEnvAndUnixSocket(t)
 }

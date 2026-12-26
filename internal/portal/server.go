@@ -29,6 +29,7 @@ import (
 	secretbox "gss.co.id/ovpn-radius/internal/crypto"
 	"gss.co.id/ovpn-radius/internal/ldapauth"
 	"gss.co.id/ovpn-radius/internal/pki"
+	"gss.co.id/ovpn-radius/internal/plugin"
 	radiusclient "gss.co.id/ovpn-radius/internal/radius"
 	"gss.co.id/ovpn-radius/internal/store"
 )
@@ -252,6 +253,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /ui/overview", s.requireUIAuth(s.handleUIOverview))
 	mux.HandleFunc("GET /ui/users", s.requireUIAuth(s.handleUIUsers))
 	mux.HandleFunc("POST /ui/users", s.requireUIAuth(s.handleUICreateUser))
+	mux.HandleFunc("POST /ui/users/test-auth", s.requireUIAuth(s.handleUITestLocalUserAuth))
 	mux.HandleFunc("GET /ui/users/{id}", s.requireUIAuth(s.handleUIUserDetail))
 	mux.HandleFunc("POST /ui/users/{id}/update", s.requireUIAuth(s.handleUIUpdateUser))
 	mux.HandleFunc("POST /ui/users/{id}/issue-cert", s.requireUIAuth(s.handleUIUserIssueCert))
@@ -623,12 +625,17 @@ func (s *Server) buildSetupData(ctx context.Context, firstRun bool, draftCfg *co
 		activeStep = 1
 	}
 	curCfg := s.getConfig()
+	var pkiCaps pki.Capabilities
+	if pm := s.getPKIManager(); pm != nil {
+		pkiCaps = pm.DetectCapabilities(ctx)
+	}
 	return map[string]any{
 		"FirstRun":      firstRun,
 		"AdminUsername": adminUser,
 		"ActiveStep":    activeStep,
 		"FieldErrors":   fieldErrs,
 		"Readiness":     s.computeReadiness(ctx),
+		"Caps":          pkiCaps,
 		"Config":        cfg,
 		"HasAuthSecret": curCfg.Radius.Authentication.Secret != "",
 		"HasAcctSecret": curCfg.Radius.Accounting.Secret != "",
@@ -749,7 +756,9 @@ func (s *Server) processSetupForm(r *http.Request, firstRun bool) (*store.AdminU
 		next.LogLevel = ll
 	}
 
-	if ap := strings.TrimSpace(r.FormValue("auth_policy")); ap == "radius_only" || ap == "chain" {
+	ap := strings.ToLower(strings.TrimSpace(r.FormValue("auth_policy")))
+	switch ap {
+	case "radius_only", "local_only", "ldap_only", "chain":
 		next.AuthPolicy = ap
 	}
 	if ao := strings.TrimSpace(r.FormValue("auth_order")); ao != "" {
@@ -764,6 +773,7 @@ func (s *Server) processSetupForm(r *http.Request, firstRun bool) (*store.AdminU
 			next.AuthOrder = order
 		}
 	}
+	next.AuthPolicy, next.AuthOrder = config.NormalizeAuthPolicy(next.AuthPolicy, next.AuthOrder)
 	next.RequirePortalUser = r.FormValue("require_portal_user") == "on"
 
 	nasID := strings.TrimSpace(r.FormValue("nas_identifier"))
@@ -781,6 +791,15 @@ func (s *Server) processSetupForm(r *http.Request, firstRun bool) (*store.AdminU
 
 	next.Radius.Enabled = r.FormValue("radius_enabled") == "on"
 	next.Radius.AuthenticationOnly = r.FormValue("radius_auth_only") == "on"
+	if next.AuthPolicy == "local_only" || next.AuthPolicy == "ldap_only" {
+		if firstRun || r.FormValue("radius_enabled") != "on" {
+			next.Radius.Enabled = false
+			next.Radius.AuthenticationOnly = true
+		}
+		if next.AuthPolicy == "ldap_only" && firstRun {
+			next.LDAP.Enabled = true
+		}
+	}
 	if mm := strings.TrimSpace(r.FormValue("radius_mfa_mode")); mm == "phone_wait" || mm == "code" {
 		next.Radius.MFAMode = mm
 	}
@@ -821,6 +840,17 @@ func (s *Server) processSetupForm(r *http.Request, firstRun bool) (*store.AdminU
 			if t := strings.TrimSpace(item); t != "" {
 				next.Radius.Disconnect.AllowedClients = append(next.Radius.Disconnect.AllowedClients, t)
 			}
+		}
+	}
+	if next.Radius.Disconnect.Enabled {
+		if strings.TrimSpace(next.Radius.Disconnect.Secret) == "" {
+			var sec [24]byte
+			if _, rerr := rand.Read(sec[:]); rerr == nil {
+				next.Radius.Disconnect.Secret = hex.EncodeToString(sec[:])
+			}
+		}
+		if len(next.Radius.Disconnect.AllowedClients) == 0 && (next.AuthPolicy == "local_only" || next.AuthPolicy == "ldap_only") {
+			next.Radius.Disconnect.AllowedClients = []string{"127.0.0.1"}
 		}
 	}
 
@@ -918,12 +948,20 @@ func (s *Server) processSetupForm(r *http.Request, firstRun bool) (*store.AdminU
 			return nil, redactedDraft(), adminUser, 4, nil, fmt.Errorf("failed to persist initial setup: %w", err)
 		}
 		cloned := next.Clone()
+		pm := pki.NewManager(cloned.PKI, cloned.OpenVPN, s.store)
 		s.mu.Lock()
 		s.cfg = cloned
 		s.radClient = radiusclient.NewClient(cloned.Radius, cloned.ServerInfo)
-		s.pkiMgr = pki.NewManager(cloned.PKI, cloned.OpenVPN, s.store)
+		s.pkiMgr = pm
 		cb := s.onConfigChanged
 		s.mu.Unlock()
+		if r.FormValue("auto_init_pqc_ca") == "on" {
+			if _, caErr := s.store.GetActiveCA(r.Context()); caErr != nil {
+				if _, initErr := pm.InitCA(r.Context(), cloned.PKI.Organization+" Root CA", cloned.PKI.DefaultAlgorithm, cloned.PKI.CAValidityDays); initErr != nil {
+					log.Warnf("setup: optional PQC CA auto-init skipped (%s): %v", cloned.PKI.DefaultAlgorithm, initErr)
+				}
+			}
+		}
 		if cb != nil {
 			cb(cloned.Clone())
 		}
@@ -1040,10 +1078,13 @@ func (s *Server) renderUsersPanel(w http.ResponseWriter, r *http.Request, status
 	if err != nil && errMsg == "" {
 		errMsg = "Failed to load users"
 	}
+	cfg := s.getConfig()
 	data := map[string]any{
 		"Users":        users,
 		"StatusFilter": sf,
 		"Query":        q,
+		"AuthPolicy":   cfg.AuthPolicy,
+		"AuthOrder":    cfg.AuthOrder,
 		"Message":      msg,
 		"Error":        errMsg,
 	}
@@ -1052,6 +1093,39 @@ func (s *Server) renderUsersPanel(w http.ResponseWriter, r *http.Request, status
 		return
 	}
 	s.renderPage(w, r, "users", "Users", data)
+}
+
+func (s *Server) handleUITestLocalUserAuth(w http.ResponseWriter, r *http.Request) {
+	if !s.allowRate("test-local:"+clientIPFromReq(r), 20, time.Minute) {
+		http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
+	_ = r.ParseForm()
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	u, err := plugin.AuthenticateLocalUser(r.Context(), s.store, r.FormValue("username"), r.FormValue("password"))
+	if err != nil {
+		fmt.Fprintf(w, `<div class="alert alert-error" role="alert">Denied: %s</div>`, html.EscapeString(err.Error()))
+		return
+	}
+	ip := u.FramedIP
+	if ip == "" {
+		ip = "Pool"
+	}
+	timeout := "No limit"
+	if u.SessionTimeout > 0 {
+		timeout = fmt.Sprintf("%ds", u.SessionTimeout)
+	}
+	maxSess := "Unlimited"
+	if u.MaxSessions > 0 {
+		maxSess = fmt.Sprintf("%d", u.MaxSessions)
+	}
+	cfg := s.getConfig()
+	note := ""
+	if cfg.AuthPolicy == "radius_only" || cfg.AuthPolicy == "ldap_only" {
+		note = fmt.Sprintf(" Note: Active Auth Policy is %s — switch to Local Database only or Chain in System Setup to allow OpenVPN logins via PostgreSQL.", html.EscapeString(cfg.AuthPolicy))
+	}
+	fmt.Fprintf(w, `<div class="alert alert-ok" role="status">Accepted local user <strong>%s</strong> (Framed-IP: <span class="mono">%s</span> · Session-Timeout: <span class="mono">%s</span> · Max Sessions: <span class="mono">%s</span>).%s</div>`,
+		html.EscapeString(u.Username), html.EscapeString(ip), html.EscapeString(timeout), html.EscapeString(maxSess), note)
 }
 
 func (s *Server) handleUIUsers(w http.ResponseWriter, r *http.Request) {
@@ -2097,12 +2171,14 @@ func (s *Server) handleAPISaveSetup(w http.ResponseWriter, r *http.Request) {
 	if body.LogLevel != "" {
 		next.LogLevel = body.LogLevel
 	}
-	if body.AuthPolicy == "radius_only" || body.AuthPolicy == "chain" {
-		next.AuthPolicy = body.AuthPolicy
+	switch strings.ToLower(strings.TrimSpace(body.AuthPolicy)) {
+	case "radius_only", "local_only", "ldap_only", "chain":
+		next.AuthPolicy = strings.ToLower(strings.TrimSpace(body.AuthPolicy))
 	}
 	if len(body.AuthOrder) > 0 {
 		next.AuthOrder = body.AuthOrder
 	}
+	next.AuthPolicy, next.AuthOrder = config.NormalizeAuthPolicy(next.AuthPolicy, next.AuthOrder)
 	next.RequirePortalUser = body.RequirePortalUser
 	next.ServerInfo = body.ServerInfo
 

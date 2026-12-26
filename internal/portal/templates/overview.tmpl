@@ -98,11 +98,15 @@
       <div class="kv-list">
         <div class="kv-row">
           <span class="kv-k">Authentication Policy</span>
-          <strong>{{if eq .Config.AuthPolicy "radius_only"}}RADIUS only (no fallback){{else}}Chain: {{join .Config.AuthOrder " → "}}{{end}}</strong>
+          <strong>{{if eq .Config.AuthPolicy "radius_only"}}RADIUS only (no fallback){{else if eq .Config.AuthPolicy "local_only"}}Local Database only (PostgreSQL){{else if eq .Config.AuthPolicy "ldap_only"}}LDAP / AD only (no fallback){{else}}Chain: {{join .Config.AuthOrder " → "}}{{end}}</strong>
         </div>
         <div class="kv-row">
-          <span class="kv-k">MFA Experience</span>
-          <span>{{if eq .Config.Radius.MFAMode "code"}}Verification code (CRV1){{else}}Approve on phone ({{.Config.Radius.AuthTimeoutSeconds}}s){{end}}</span>
+          <span class="kv-k">{{if eq .Config.AuthPolicy "local_only"}}Credential Store{{else if eq .Config.AuthPolicy "ldap_only"}}Directory Backend{{else}}MFA Experience{{end}}</span>
+          <span>{{if eq .Config.AuthPolicy "local_only"}}PostgreSQL bcrypt (no external server){{else if eq .Config.AuthPolicy "ldap_only"}}{{.Config.LDAP.DirectoryType}} (configure in LDAP / AD Client){{else if eq .Config.Radius.MFAMode "code"}}Verification code (CRV1){{else}}Approve on phone ({{.Config.Radius.AuthTimeoutSeconds}}s){{end}}</span>
+        </div>
+        <div class="kv-row">
+          <span class="kv-k">Post-Quantum Security</span>
+          <a href="/ui/pki" hx-get="/ui/pki" hx-target="#page-content" hx-push-url="true">{{.Config.PKI.DefaultAlgorithm}} · {{shortID .Config.OpenVPN.TLSGroups 24}} →</a>
         </div>
         <div class="kv-row">
           <span class="kv-k">RFC 5176 Disconnect Listener</span>

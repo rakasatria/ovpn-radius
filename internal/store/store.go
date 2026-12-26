@@ -124,11 +124,13 @@ type Session struct {
 	StartTime        time.Time  `json:"start_time"`
 	LastUpdateTime   time.Time  `json:"last_update_time"`
 	StopTime         *time.Time `json:"stop_time,omitempty"`
-	SessionTime      int64      `json:"session_time"`
-	SessionTimeout   int        `json:"session_timeout"` // enforced max tunnel duration (seconds) from RADIUS Access-Accept / policy
-	InputOctets      int64      `json:"input_octets"`
-	OutputOctets     int64      `json:"output_octets"`
-	TerminateCause   string     `json:"terminate_cause"`
+	SessionTime           int64      `json:"session_time"`
+	SessionTimeout        int        `json:"session_timeout"` // enforced max tunnel duration (seconds) from RADIUS Access-Accept / policy
+	InputOctets           int64      `json:"input_octets"`
+	OutputOctets          int64      `json:"output_octets"`
+	TerminateCause        string     `json:"terminate_cause"`
+	AcctStartPending      bool       `json:"acct_start_pending,omitempty"`      // true until Accounting-Start receives Accounting-Response
+	PendingTerminateCause string     `json:"pending_terminate_cause,omitempty"` // server-recorded teardown reason before closure confirmed
 }
 
 // AuthChallenge stores a single-use short-lived RADIUS Access-Challenge opaque State for OpenVPN CRV1 code mode.
@@ -255,9 +257,14 @@ type Store interface {
 	UpsertAuthSession(ctx context.Context, s *Session) (*Session, error)
 	StartSession(ctx context.Context, s *Session) (*Session, error)
 	UpdateSessionInterim(ctx context.Context, acctSessionID string, framedIP string, sessionTime, inputOctets, outputOctets int64) error
+	UpdateSessionOpenVPNCID(ctx context.Context, acctSessionID, cid string) error
+	MarkSessionAcctStarted(ctx context.Context, acctSessionID string) error
+	SetSessionPendingTerminateCause(ctx context.Context, acctSessionID, cause string) error
+	TransitionActiveSessionToStopped(ctx context.Context, acctSessionID string, sessionTime, inputOctets, outputOctets int64, fallbackCause string) (bool, *Session, error)
 	StopSession(ctx context.Context, acctSessionID string, sessionTime, inputOctets, outputOctets int64, terminateCause string) error
 	GetSessionByAcctID(ctx context.Context, acctSessionID string) (*Session, error)
 	GetActiveSessionByClientID(ctx context.Context, clientID string) (*Session, error)
+	GetLiveSessionByClientID(ctx context.Context, clientID string) (*Session, error)
 	FindActiveSessions(ctx context.Context, acctSessionID, username, framedIP string) ([]Session, error)
 	CountActiveSessionsByUser(ctx context.Context, username string) (int, error)
 	ListSessions(ctx context.Context, filter SessionFilter) ([]Session, error)

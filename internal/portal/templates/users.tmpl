@@ -21,7 +21,7 @@
     <div class="card-head">
       <div>
         <h3>Add VPN user</h3>
-        <div class="card-desc">Creates an OpenVPN client identity. Does not grant portal administrator access.</div>
+        <div class="card-desc">Creates an OpenVPN client identity. Does not grant portal administrator access.{{if eq .AuthPolicy "local_only"}} Active policy: <strong>Local Database only</strong> — users sign in with the password set below.{{else if eq .AuthPolicy "radius_only"}} Active policy: <strong>RADIUS only</strong> — local passwords are ignored unless policy is switched to Local Database or Chain in System Setup.{{end}}</div>
       </div>
     </div>
     <form class="form-grid" hx-post="/ui/users" hx-include="#users-status-filter" hx-target="#users-panel" hx-swap="outerHTML">
@@ -49,6 +49,21 @@
         <button type="submit" class="btn btn-primary" data-pending-text="Creating…">Create VPN user</button>
       </div>
     </form>
+  </div>
+
+  <div class="card mb">
+    <details class="card-details">
+      <summary>Test Local Database VPN Login (PostgreSQL bcrypt)</summary>
+      <form class="inline-form mt" hx-post="/ui/users/test-auth" hx-target="#local-user-test-box" hx-swap="innerHTML">
+        <input type="text" name="username" placeholder="VPN username" required autocomplete="off">
+        <div class="pw-wrap" style="flex:1;min-width:160px">
+          <input id="test-local-user-pw" type="password" name="password" placeholder="Password" required autocomplete="off">
+          <button type="button" class="pw-toggle" data-toggle-password="test-local-user-pw" aria-pressed="false" aria-label="Show local test password">Show</button>
+        </div>
+        <button type="submit" class="btn btn-outline" data-pending-text="Verifying…">Test Local Login</button>
+      </form>
+      <div id="local-user-test-box" class="mt"></div>
+    </details>
   </div>
 
   {{template "users_results.tmpl" .}}

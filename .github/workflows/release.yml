@@ -59,8 +59,10 @@ jobs:
               -o "dist/ovpn-radius-${GOOS}-${GOARCH}" .
           done
           cp deploy/systemd/ovpn-radius.service dist/
+          cp deploy/systemd/openvpn-server-override.conf dist/
+          cp deploy/systemd/ovpn-radius-tmpfiles.conf dist/
           cp deploy/systemd/env.example dist/
-          (cd dist && sha256sum ovpn-radius-* ovpn-radius.service env.example > SHA256SUMS.txt)
+          (cd dist && sha256sum ovpn-radius-* ovpn-radius.service openvpn-server-override.conf ovpn-radius-tmpfiles.conf env.example > SHA256SUMS.txt)
           ls -lh dist/
 
       - name: Upload release binaries artifact

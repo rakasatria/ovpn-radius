@@ -188,9 +188,13 @@ CREATE TABLE IF NOT EXISTS sessions (
 	session_timeout INT NOT NULL DEFAULT 0,
 	input_octets BIGINT NOT NULL DEFAULT 0,
 	output_octets BIGINT NOT NULL DEFAULT 0,
-	terminate_cause TEXT NOT NULL DEFAULT ''
+	terminate_cause TEXT NOT NULL DEFAULT '',
+	acct_start_pending BOOLEAN NOT NULL DEFAULT FALSE,
+	pending_terminate_cause TEXT NOT NULL DEFAULT ''
 );
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS session_timeout INT NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS acct_start_pending BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS pending_terminate_cause TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status);
 CREATE INDEX IF NOT EXISTS idx_sessions_username ON sessions(username);
 CREATE INDEX IF NOT EXISTS idx_sessions_client_id ON sessions(client_id);
@@ -1235,7 +1239,7 @@ func (s *PostgresStore) FindNASClientByIP(ctx context.Context, ip string) (*NASC
 
 // --- Sessions ---
 
-const sessionSelectCols = `id, acct_session_id, client_id, openvpn_cid, username, auth_source, nas_ip, nas_identifier, framed_ip, calling_station_id, class_hex, status, start_time, last_update_time, stop_time, session_time, session_timeout, input_octets, output_octets, terminate_cause`
+const sessionSelectCols = `id, acct_session_id, client_id, openvpn_cid, username, auth_source, nas_ip, nas_identifier, framed_ip, calling_station_id, class_hex, status, start_time, last_update_time, stop_time, session_time, session_timeout, input_octets, output_octets, terminate_cause, acct_start_pending, pending_terminate_cause`
 
 func scanSession(scanner interface{ Scan(...any) error }) (*Session, error) {
 	var sess Session
@@ -1245,6 +1249,7 @@ func scanSession(scanner interface{ Scan(...any) error }) (*Session, error) {
 		&sess.AuthSource, &sess.NASIP, &sess.NASIdentifier, &sess.FramedIP, &sess.CallingStationID,
 		&sess.ClassHex, &sess.Status, &sess.StartTime, &sess.LastUpdateTime, &stopTime,
 		&sess.SessionTime, &sess.SessionTimeout, &sess.InputOctets, &sess.OutputOctets, &sess.TerminateCause,
+		&sess.AcctStartPending, &sess.PendingTerminateCause,
 	)
 	if err != nil {
 		return nil, err
@@ -1333,8 +1338,8 @@ func (s *PostgresStore) StartSession(ctx context.Context, sess *Session) (*Sessi
 	err := s.db.QueryRowContext(ctx, `
 		INSERT INTO sessions (
 			acct_session_id, client_id, openvpn_cid, username, auth_source,
-			nas_ip, nas_identifier, framed_ip, calling_station_id, class_hex, status, session_timeout
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'active',$11)
+			nas_ip, nas_identifier, framed_ip, calling_station_id, class_hex, status, session_timeout, acct_start_pending
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'active',$11,$12)
 		ON CONFLICT (acct_session_id) DO UPDATE SET
 			client_id = CASE WHEN EXCLUDED.client_id <> '' THEN EXCLUDED.client_id ELSE sessions.client_id END,
 			openvpn_cid = CASE WHEN EXCLUDED.openvpn_cid <> '' THEN EXCLUDED.openvpn_cid ELSE sessions.openvpn_cid END,
@@ -1345,16 +1350,79 @@ func (s *PostgresStore) StartSession(ctx context.Context, sess *Session) (*Sessi
 			calling_station_id = CASE WHEN EXCLUDED.calling_station_id <> '' THEN EXCLUDED.calling_station_id ELSE sessions.calling_station_id END,
 			class_hex = CASE WHEN EXCLUDED.class_hex <> '' THEN EXCLUDED.class_hex ELSE sessions.class_hex END,
 			session_timeout = CASE WHEN EXCLUDED.session_timeout > 0 THEN EXCLUDED.session_timeout ELSE sessions.session_timeout END,
+			acct_start_pending = EXCLUDED.acct_start_pending,
+			start_time = CASE WHEN sessions.status <> 'active' THEN NOW() ELSE sessions.start_time END,
 			status = 'active',
 			last_update_time = NOW()
 		RETURNING id, start_time, last_update_time`,
 		sess.AcctSessionID, sess.ClientID, sess.OpenVPNCID, sess.Username, sess.AuthSource,
-		sess.NASIP, sess.NASIdentifier, sess.FramedIP, sess.CallingStationID, sess.ClassHex, sess.SessionTimeout,
+		sess.NASIP, sess.NASIdentifier, sess.FramedIP, sess.CallingStationID, sess.ClassHex, sess.SessionTimeout, sess.AcctStartPending,
 	).Scan(&out.ID, &out.StartTime, &out.LastUpdateTime)
 	if err != nil {
 		return nil, err
 	}
 	return &out, nil
+}
+
+func (s *PostgresStore) UpdateSessionOpenVPNCID(ctx context.Context, acctSessionID, cid string) error {
+	cid = strings.TrimSpace(cid)
+	if acctSessionID == "" || cid == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET openvpn_cid = $2, last_update_time = NOW() WHERE acct_session_id = $1 AND status = 'active'`,
+		acctSessionID, cid,
+	)
+	return err
+}
+
+func (s *PostgresStore) MarkSessionAcctStarted(ctx context.Context, acctSessionID string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET acct_start_pending = FALSE, last_update_time = NOW() WHERE acct_session_id = $1`,
+		acctSessionID,
+	)
+	return err
+}
+
+func (s *PostgresStore) SetSessionPendingTerminateCause(ctx context.Context, acctSessionID, cause string) error {
+	cause = strings.TrimSpace(cause)
+	if acctSessionID == "" || cause == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET pending_terminate_cause = $2, last_update_time = NOW() WHERE acct_session_id = $1 AND status = 'active'`,
+		acctSessionID, cause,
+	)
+	return err
+}
+
+func (s *PostgresStore) TransitionActiveSessionToStopped(ctx context.Context, acctSessionID string, sessionTime, inputOctets, outputOctets int64, fallbackCause string) (bool, *Session, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE sessions SET
+			status = 'stopped',
+			stop_time = COALESCE(stop_time, NOW()),
+			last_update_time = NOW(),
+			session_time = GREATEST(session_time, $2),
+			input_octets = GREATEST(input_octets, $3),
+			output_octets = GREATEST(output_octets, $4),
+			terminate_cause = CASE
+				WHEN ($5 = '' OR $5 = 'User-Request') AND pending_terminate_cause <> '' THEN pending_terminate_cause
+				WHEN $5 <> '' THEN $5
+				WHEN pending_terminate_cause <> '' THEN pending_terminate_cause
+				ELSE terminate_cause
+			END
+		WHERE acct_session_id = $1 AND status = 'active'`,
+		acctSessionID, sessionTime, inputOctets, outputOctets, strings.TrimSpace(fallbackCause),
+	)
+	if err != nil {
+		return false, nil, err
+	}
+	affected, _ := res.RowsAffected()
+	finalSess, gerr := s.GetSessionByAcctID(ctx, acctSessionID)
+	if gerr != nil {
+		return affected > 0, nil, gerr
+	}
+	return affected > 0, finalSess, nil
 }
 
 func (s *PostgresStore) UpdateSessionInterim(ctx context.Context, acctSessionID string, framedIP string, sessionTime, inputOctets, outputOctets int64) error {
@@ -1412,6 +1480,22 @@ func (s *PostgresStore) GetActiveSessionByClientID(ctx context.Context, clientID
 		  )
 		ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, start_time DESC
 		LIMIT 1`, clientID, maxAgeMs))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return sess, err
+}
+
+func (s *PostgresStore) GetLiveSessionByClientID(ctx context.Context, clientID string) (*Session, error) {
+	clientID = strings.TrimSpace(clientID)
+	if clientID == "" {
+		return nil, ErrNotFound
+	}
+	sess, err := scanSession(s.db.QueryRowContext(ctx, `
+		SELECT `+sessionSelectCols+` FROM sessions
+		WHERE client_id = $1 AND status = 'active'
+		ORDER BY start_time DESC
+		LIMIT 1`, clientID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}

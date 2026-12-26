@@ -844,6 +844,10 @@ func (m *MemoryStore) StartSession(ctx context.Context, sess *Session) (*Session
 		if sess.SessionTimeout > 0 {
 			existing.SessionTimeout = sess.SessionTimeout
 		}
+		if existing.Status != SessionStatusActive {
+			existing.StartTime = now
+		}
+		existing.AcctStartPending = sess.AcctStartPending
 		existing.Status = SessionStatusActive
 		existing.LastUpdateTime = now
 		m.sessions[sess.AcctSessionID] = existing
@@ -857,6 +861,101 @@ func (m *MemoryStore) StartSession(ctx context.Context, sess *Session) (*Session
 	cp.LastUpdateTime = now
 	m.sessions[cp.AcctSessionID] = cp
 	return &cp, nil
+}
+
+// SetSessionStartTime overrides StartTime for a session in tests (used to simulate elapsed Session-Timeout without sleeping).
+func (m *MemoryStore) SetSessionStartTime(acctSessionID string, start time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if sess, ok := m.sessions[acctSessionID]; ok {
+		sess.StartTime = start.UTC()
+		m.sessions[acctSessionID] = sess
+	}
+}
+
+func (m *MemoryStore) UpdateSessionOpenVPNCID(ctx context.Context, acctSessionID, cid string) error {
+	cid = strings.TrimSpace(cid)
+	if acctSessionID == "" || cid == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.sessions[acctSessionID]
+	if !ok || sess.Status != SessionStatusActive {
+		return nil
+	}
+	sess.OpenVPNCID = cid
+	sess.LastUpdateTime = time.Now().UTC()
+	m.sessions[acctSessionID] = sess
+	return nil
+}
+
+func (m *MemoryStore) MarkSessionAcctStarted(ctx context.Context, acctSessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.sessions[acctSessionID]
+	if !ok {
+		return ErrNotFound
+	}
+	sess.AcctStartPending = false
+	sess.LastUpdateTime = time.Now().UTC()
+	m.sessions[acctSessionID] = sess
+	return nil
+}
+
+func (m *MemoryStore) SetSessionPendingTerminateCause(ctx context.Context, acctSessionID, cause string) error {
+	cause = strings.TrimSpace(cause)
+	if acctSessionID == "" || cause == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.sessions[acctSessionID]
+	if !ok || sess.Status != SessionStatusActive {
+		return nil
+	}
+	sess.PendingTerminateCause = cause
+	sess.LastUpdateTime = time.Now().UTC()
+	m.sessions[acctSessionID] = sess
+	return nil
+}
+
+func (m *MemoryStore) TransitionActiveSessionToStopped(ctx context.Context, acctSessionID string, sessionTime, inputOctets, outputOctets int64, fallbackCause string) (bool, *Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.sessions[acctSessionID]
+	if !ok {
+		return false, nil, ErrNotFound
+	}
+	if sess.Status != SessionStatusActive {
+		cp := sess
+		return false, &cp, nil
+	}
+	now := time.Now().UTC()
+	sess.Status = SessionStatusStopped
+	sess.StopTime = &now
+	sess.LastUpdateTime = now
+	if sessionTime > sess.SessionTime {
+		sess.SessionTime = sessionTime
+	}
+	if inputOctets > sess.InputOctets {
+		sess.InputOctets = inputOctets
+	}
+	if outputOctets > sess.OutputOctets {
+		sess.OutputOctets = outputOctets
+	}
+	fc := strings.TrimSpace(fallbackCause)
+	switch {
+	case (fc == "" || fc == "User-Request") && sess.PendingTerminateCause != "":
+		sess.TerminateCause = sess.PendingTerminateCause
+	case fc != "":
+		sess.TerminateCause = fc
+	case sess.PendingTerminateCause != "":
+		sess.TerminateCause = sess.PendingTerminateCause
+	}
+	m.sessions[acctSessionID] = sess
+	cp := sess
+	return true, &cp, nil
 }
 
 func (m *MemoryStore) UpdateSessionInterim(ctx context.Context, acctSessionID string, framedIP string, sessionTime, inputOctets, outputOctets int64) error {
@@ -951,6 +1050,29 @@ func (m *MemoryStore) GetActiveSessionByClientID(ctx context.Context, clientID s
 			cp := s
 			best = &cp
 		} else if s.Status == best.Status && s.StartTime.After(best.StartTime) {
+			cp := s
+			best = &cp
+		}
+	}
+	if best == nil {
+		return nil, ErrNotFound
+	}
+	return best, nil
+}
+
+func (m *MemoryStore) GetLiveSessionByClientID(ctx context.Context, clientID string) (*Session, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	clientID = strings.TrimSpace(clientID)
+	if clientID == "" {
+		return nil, ErrNotFound
+	}
+	var best *Session
+	for _, s := range m.sessions {
+		if s.ClientID != clientID || s.Status != SessionStatusActive {
+			continue
+		}
+		if best == nil || s.StartTime.After(best.StartTime) {
 			cp := s
 			best = &cp
 		}

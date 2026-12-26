@@ -39,6 +39,9 @@ var ErrAuthControlGone = errors.New("openvpn auth_control_file removed before ve
 // ExitCodeDeferred is the OpenVPN 2.x script exit code signaling deferred authentication via auth_control_file.
 const ExitCodeDeferred = 2
 
+// Precomputed dummy bcrypt hash for constant-time comparison when a local DB user does not exist.
+var dummyLocalBcryptHash, _ = bcrypt.GenerateFromPassword([]byte("ovpn-radius-local-timing-guard"), bcrypt.DefaultCost)
+
 // RadiusClient defines the subset of radiusclient.Client used by the OpenVPN plugin (mockable in tests).
 type RadiusClient interface {
 	Authenticate(ctx context.Context, req radiusclient.AuthRequest) (*radiusclient.AuthResponse, error)
@@ -69,22 +72,99 @@ type AuthDecision struct {
 // - client-disconnect (consistent Acct-Session-Id + RADIUS Accounting-Stop)
 // - periodic Interim-Update sync & Session-Timeout enforcement via OpenVPN Management Interface
 type Plugin struct {
-	mu         sync.RWMutex
-	cfg        *config.Config
-	store      store.Store
-	radClient  RadiusClient
-	ldapClient LDAPAuthenticator
-	mgmt       openvpn.Killer
+	mu               sync.RWMutex
+	expiryMu         sync.Mutex
+	cfg              *config.Config
+	store            store.Store
+	radClient        RadiusClient
+	ldapClient       LDAPAuthenticator
+	mgmt             openvpn.Killer
+	closureMaxChecks int
+	closurePollDelay time.Duration
 }
 
 func New(cfg *config.Config, st store.Store, rad RadiusClient, ldapCli LDAPAuthenticator, mgmt openvpn.Killer) *Plugin {
 	return &Plugin{
-		cfg:        cfg.Clone(),
-		store:      st,
-		radClient:  rad,
-		ldapClient: ldapCli,
-		mgmt:       mgmt,
+		cfg:              cfg.Clone(),
+		store:            st,
+		radClient:        rad,
+		ldapClient:       ldapCli,
+		mgmt:             mgmt,
+		closureMaxChecks: 40,
+		closurePollDelay: 75 * time.Millisecond,
 	}
+}
+
+// SetClosureVerifyPolicy overrides the bounded ConfirmClientClosed polling parameters (useful in fast unit tests).
+func (p *Plugin) SetClosureVerifyPolicy(maxChecks int, pollDelay time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if maxChecks > 0 {
+		p.closureMaxChecks = maxChecks
+	}
+	if pollDelay > 0 {
+		p.closurePollDelay = pollDelay
+	}
+}
+
+func (p *Plugin) closurePolicy() (int, time.Duration) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	mc, pd := p.closureMaxChecks, p.closurePollDelay
+	if mc <= 0 {
+		mc = 40
+	}
+	if pd <= 0 {
+		pd = 75 * time.Millisecond
+	}
+	return mc, pd
+}
+
+// InterimSyncConfig returns the active interim sync interval and whether OpenVPN management is configured.
+func (p *Plugin) InterimSyncConfig() (intervalSeconds int, mgmtConfigured bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.cfg != nil {
+		intervalSeconds = p.cfg.OpenVPN.InterimSyncSeconds
+		mgmtConfigured = strings.TrimSpace(p.cfg.OpenVPN.ManagementAddress) != "" && p.mgmt != nil
+	}
+	return intervalSeconds, mgmtConfigured
+}
+
+// AuthenticateLocalUser validates a PostgreSQL local VPN user account (status, expiry, and bcrypt password)
+// without logging or echoing secrets.
+func AuthenticateLocalUser(ctx context.Context, st store.Store, username, password string) (*store.User, error) {
+	if st == nil {
+		_ = bcrypt.CompareHashAndPassword(dummyLocalBcryptHash, []byte(password))
+		return nil, errors.New("database store unavailable")
+	}
+	username = strings.TrimSpace(username)
+	if username == "" || password == "" {
+		_ = bcrypt.CompareHashAndPassword(dummyLocalBcryptHash, []byte(password))
+		return nil, errors.New("username and password are required")
+	}
+	u, err := st.GetUserByUsername(ctx, username)
+	if err != nil || u == nil {
+		_ = bcrypt.CompareHashAndPassword(dummyLocalBcryptHash, []byte(password))
+		return nil, errors.New("invalid local credentials")
+	}
+	if u.Status == store.UserStatusArchived {
+		return nil, errors.New("user is archived")
+	}
+	if !u.Enabled || u.Status == store.UserStatusDisabled {
+		return nil, errors.New("VPN disabled for user in portal")
+	}
+	if u.ExpiresAt != nil && time.Now().UTC().After(*u.ExpiresAt) {
+		return nil, errors.New("user account has expired")
+	}
+	if u.AuthSource != store.AuthSourceLocal || u.PasswordHash == "" {
+		_ = bcrypt.CompareHashAndPassword(dummyLocalBcryptHash, []byte(password))
+		return nil, errors.New("user is not configured for local database authentication")
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)); err != nil {
+		return nil, errors.New("invalid local credentials")
+	}
+	return u, nil
 }
 
 // UpdateConfig hot-reloads runtime config and clients safely under mutex.
@@ -701,13 +781,8 @@ func (p *Plugin) evaluateParsedCredentials(ctx context.Context, cfg *config.Conf
 		}
 	}
 
-	// 2. Enforce AuthPolicy: "radius_only" strictly forbids LDAP or local password fallback!
-	order := cfg.AuthOrder
-	if strings.EqualFold(cfg.AuthPolicy, "radius_only") {
-		order = []string{"radius"}
-	} else if len(order) == 0 {
-		order = []string{"radius"}
-	}
+	// 2. Enforce AuthPolicy: "radius_only", "local_only", "ldap_only", or ordered "chain".
+	policy, order := config.NormalizeAuthPolicy(cfg.AuthPolicy, cfg.AuthOrder)
 
 	mfaMode := strings.ToLower(strings.TrimSpace(cfg.Radius.MFAMode))
 	if mfaMode == "" {
@@ -716,6 +791,11 @@ func (p *Plugin) evaluateParsedCredentials(ctx context.Context, cfg *config.Conf
 
 	// Check if incoming password is an OpenVPN CRV1 dynamic challenge continuation
 	crvStateID, crvCode, isCRV1 := ParseCRV1Response(password)
+	if isCRV1 && (policy == "local_only" || policy == "ldap_only") {
+		reason := "Challenge code response rejected outside RADIUS code mode"
+		logAuth(policy, "Access-Reject", reason)
+		return AuthDecision{Accepted: false, Reason: reason}
+	}
 	if isCRV1 && mfaMode != "code" {
 		// NEVER silently accept or downgrade CRV1 in phone_wait mode
 		reason := "Challenge code response rejected in phone_wait mode"
@@ -731,6 +811,9 @@ func (p *Plugin) evaluateParsedCredentials(ctx context.Context, cfg *config.Conf
 	for _, backend := range order {
 		switch strings.ToLower(strings.TrimSpace(backend)) {
 		case "radius":
+			if policy == "local_only" || policy == "ldap_only" {
+				continue
+			}
 			if !cfg.Radius.Enabled || radClient == nil {
 				lastReasons = append(lastReasons, "radius: disabled or unconfigured")
 				continue
@@ -838,7 +921,7 @@ func (p *Plugin) evaluateParsedCredentials(ctx context.Context, cfg *config.Conf
 			}
 
 		case "ldap", "openldap", "ad":
-			if strings.EqualFold(cfg.AuthPolicy, "radius_only") || !cfg.LDAP.Enabled {
+			if policy == "radius_only" || policy == "local_only" || !cfg.LDAP.Enabled {
 				continue
 			}
 			var auth LDAPAuthenticator = ldapOverride
@@ -870,10 +953,16 @@ func (p *Plugin) evaluateParsedCredentials(ctx context.Context, cfg *config.Conf
 			}
 
 		case "local":
-			if strings.EqualFold(cfg.AuthPolicy, "radius_only") {
+			if policy == "radius_only" || policy == "ldap_only" {
+				continue
+			}
+			if isCRV1 {
+				lastReasons = append(lastReasons, "local: challenge code response is not valid for local database login")
 				continue
 			}
 			if dbUser == nil || dbUser.AuthSource != store.AuthSourceLocal || dbUser.PasswordHash == "" {
+				_ = bcrypt.CompareHashAndPassword(dummyLocalBcryptHash, []byte(password))
+				lastReasons = append(lastReasons, "local: invalid credentials")
 				continue
 			}
 			if err := bcrypt.CompareHashAndPassword([]byte(dbUser.PasswordHash), []byte(password)); err == nil {
@@ -1008,7 +1097,9 @@ func (p *Plugin) HandleConnect(ctx context.Context, clientConfigFilePath string)
 	if sess.CallingStationID == "" {
 		sess.CallingStationID = callingIP
 	}
+	needExternalAcct := cfg.Radius.Enabled && !cfg.Radius.AuthenticationOnly && radClient != nil
 	sess.Status = store.SessionStatusActive
+	sess.AcctStartPending = needExternalAcct
 
 	if p.store != nil {
 		started, err := p.store.StartSession(ctx, sess)
@@ -1018,7 +1109,7 @@ func (p *Plugin) HandleConnect(ctx context.Context, clientConfigFilePath string)
 		sess = started
 	}
 
-	if cfg.Radius.Enabled && !cfg.Radius.AuthenticationOnly && radClient != nil {
+	if needExternalAcct {
 		if err := radClient.SendAccounting(ctx, radiusclient.AcctRequest{
 			Status:           radiusclient.AcctStatusStart,
 			SessionID:        sess.AcctSessionID,
@@ -1028,6 +1119,9 @@ func (p *Plugin) HandleConnect(ctx context.Context, clientConfigFilePath string)
 			ClassHex:         sess.ClassHex,
 		}); err != nil {
 			return fmt.Errorf("send RADIUS Accounting-Start: %w", err)
+		}
+		if p.store != nil {
+			_ = p.store.MarkSessionAcctStarted(ctx, sess.AcctSessionID)
 		}
 	}
 
@@ -1087,11 +1181,29 @@ func (p *Plugin) HandleDisconnect(ctx context.Context) error {
 		duration = int64(time.Since(sess.StartTime).Seconds())
 	}
 
+	terminateCause := "User-Request"
+	skipAcctStop := false
 	if p.store != nil {
-		_ = p.store.StopSession(ctx, sess.AcctSessionID, duration, bytesIn, bytesOut, "User-Request")
+		won, finalSess, terr := p.store.TransitionActiveSessionToStopped(ctx, sess.AcctSessionID, duration, bytesIn, bytesOut, "User-Request")
+		if terr == nil && finalSess != nil {
+			if !won {
+				// Already stopped by Session-Timeout enforcer or RFC 5176 DAS; only persist final OpenVPN byte counters.
+				_ = p.store.StopSession(ctx, finalSess.AcctSessionID, duration, bytesIn, bytesOut, finalSess.TerminateCause)
+				log.Infof("disconnect: session %s already terminated by %s; updated final counters", finalSess.AcctSessionID, finalSess.TerminateCause)
+				return nil
+			}
+			if finalSess.TerminateCause != "" {
+				terminateCause = finalSess.TerminateCause
+			}
+			if finalSess.AcctStartPending {
+				skipAcctStop = true
+			}
+		} else {
+			_ = p.store.StopSession(ctx, sess.AcctSessionID, duration, bytesIn, bytesOut, "User-Request")
+		}
 	}
 
-	if cfg.Radius.Enabled && !cfg.Radius.AuthenticationOnly && radClient != nil {
+	if !skipAcctStop && cfg.Radius.Enabled && !cfg.Radius.AuthenticationOnly && radClient != nil {
 		if err := radClient.SendAccounting(ctx, radiusclient.AcctRequest{
 			Status:           radiusclient.AcctStatusStop,
 			SessionID:        sess.AcctSessionID,
@@ -1102,20 +1214,242 @@ func (p *Plugin) HandleDisconnect(ctx context.Context) error {
 			SessionTime:      duration,
 			InputOctets:      bytesIn,
 			OutputOctets:     bytesOut,
-			TerminateCause:   "User-Request",
+			TerminateCause:   terminateCause,
 		}); err != nil {
 			return fmt.Errorf("send RADIUS Accounting-Stop: %w", err)
 		}
 	}
 
-	log.Infof("disconnect: session %s stopped for user %q (duration=%ds, in=%d, out=%d)",
-		sess.AcctSessionID, sess.Username, duration, bytesIn, bytesOut)
+	log.Infof("disconnect: session %s stopped for user %q (cause=%s, duration=%ds, in=%d, out=%d)",
+		sess.AcctSessionID, sess.Username, terminateCause, duration, bytesIn, bytesOut)
 	return nil
 }
 
-// SyncInterimSessions polls OpenVPN Management Interface `status 2`, updates live octets/CIDs in PostgreSQL,
+func matchSessionToLiveClient(sess store.Session, clients []openvpn.ClientInfo) *openvpn.ClientInfo {
+	for i := range clients {
+		cl := &clients[i]
+		if sess.OpenVPNCID != "" && cl.ClientID == sess.OpenVPNCID {
+			return cl
+		}
+	}
+	for i := range clients {
+		cl := &clients[i]
+		if sess.ClientID != "" && cl.RealAddress == sess.ClientID {
+			if sess.Username == "" || strings.EqualFold(cl.Username, sess.Username) || strings.EqualFold(cl.CommonName, sess.Username) {
+				return cl
+			}
+		}
+	}
+	for i := range clients {
+		cl := &clients[i]
+		if sess.FramedIP != "" && cl.VirtualAddress == sess.FramedIP {
+			if sess.Username == "" || strings.EqualFold(cl.Username, sess.Username) || strings.EqualFold(cl.CommonName, sess.Username) {
+				return cl
+			}
+		}
+	}
+	return nil
+}
+
+func (p *Plugin) enforceExpiredClient(
+	ctx context.Context,
+	cfg *config.Config,
+	radClient RadiusClient,
+	mgmt openvpn.Killer,
+	sess *store.Session,
+	cl *openvpn.ClientInfo,
+) {
+	p.expiryMu.Lock()
+	defer p.expiryMu.Unlock()
+
+	// Re-check session status under lock so concurrent deadline + interim ticks never double-kill.
+	if p.store != nil {
+		if latest, err := p.store.GetSessionByAcctID(ctx, sess.AcctSessionID); err == nil && latest != nil {
+			if latest.Status != store.SessionStatusActive {
+				return
+			}
+			sess = latest
+		}
+	}
+
+	cid := sess.OpenVPNCID
+	realAddr := sess.ClientID
+	virtAddr := sess.FramedIP
+	bytesIn := sess.InputOctets
+	bytesOut := sess.OutputOctets
+	if cl != nil {
+		if cl.ClientID != "" {
+			cid = cl.ClientID
+		}
+		if cl.RealAddress != "" {
+			realAddr = cl.RealAddress
+		}
+		if cl.VirtualAddress != "" {
+			virtAddr = cl.VirtualAddress
+		}
+		bytesIn = cl.BytesReceived
+		bytesOut = cl.BytesSent
+	}
+
+	duration := int64(0)
+	if !sess.StartTime.IsZero() {
+		duration = int64(time.Since(sess.StartTime).Seconds())
+	} else if cl != nil && !cl.ConnectedSince.IsZero() {
+		duration = int64(time.Since(cl.ConnectedSince).Seconds())
+	}
+	if duration < 0 {
+		duration = 0
+	}
+
+	log.Infof("session-timeout: session %s for user %q reached %ds >= %ds; disconnecting live tunnel",
+		sess.AcctSessionID, sess.Username, duration, sess.SessionTimeout)
+
+	// Persist pending terminate cause while keeping status='active' so client-disconnect never mislabels it User-Request.
+	if p.store != nil {
+		_ = p.store.SetSessionPendingTerminateCause(ctx, sess.AcctSessionID, "Session-Timeout")
+	}
+
+	killed, kerr := mgmt.DisconnectClient(ctx, cid, sess.Username, realAddr, virtAddr)
+	if kerr != nil || killed == 0 {
+		log.Warnf("session-timeout: failed to disconnect expired tunnel %s (%s): killed=%d err=%v",
+			sess.AcctSessionID, sess.Username, killed, kerr)
+		if p.store != nil {
+			_ = p.store.UpdateSessionInterim(ctx, sess.AcctSessionID, virtAddr, duration, bytesIn, bytesOut)
+		}
+		return
+	}
+
+	target := openvpn.ClientTarget{
+		ClientID:       cid,
+		RealAddress:    realAddr,
+		VirtualAddress: virtAddr,
+		Username:       sess.Username,
+	}
+	maxChecks, pollDelay := p.closurePolicy()
+
+	// Stage 1: fast check for immediate closure (returns in 0ms if tunnel already gone).
+	stage1Checks := 3
+	if maxChecks < stage1Checks {
+		stage1Checks = maxChecks
+	}
+	verifyErr := openvpn.ConfirmClientClosed(ctx, mgmt, target, stage1Checks, pollDelay)
+	// Stage 2: OpenVPN 2.6.14 client-kill schedules exit (~2-3s); issue targeted `kill <realAddr>` to terminate promptly.
+	if verifyErr != nil && maxChecks > stage1Checks {
+		if realAddr != "" {
+			if directKiller, ok := mgmt.(interface {
+				KillByTarget(context.Context, string) error
+			}); ok {
+				if err := directKiller.KillByTarget(ctx, realAddr); err != nil {
+					log.Debugf("session-timeout: targeted kill fallback for %s (%s): %v", sess.AcctSessionID, realAddr, err)
+				}
+			}
+		}
+		verifyErr = openvpn.ConfirmClientClosed(ctx, mgmt, target, maxChecks-stage1Checks, pollDelay)
+	}
+	if verifyErr != nil {
+		log.Warnf("session-timeout: closure unconfirmed for expired tunnel %s (%s): %v",
+			sess.AcctSessionID, sess.Username, verifyErr)
+		if p.store != nil {
+			_ = p.store.UpdateSessionInterim(ctx, sess.AcctSessionID, virtAddr, duration, bytesIn, bytesOut)
+		}
+		return
+	}
+
+	won := true
+	finalSess := sess
+	if p.store != nil {
+		var terr error
+		won, finalSess, terr = p.store.TransitionActiveSessionToStopped(ctx, sess.AcctSessionID, duration, bytesIn, bytesOut, "Session-Timeout")
+		if terr != nil {
+			log.Warnf("session-timeout: failed to transition session %s to stopped: %v", sess.AcctSessionID, terr)
+			return
+		}
+	}
+	if !won || finalSess == nil || finalSess.AcctStartPending {
+		return
+	}
+	if cfg.Radius.Enabled && !cfg.Radius.AuthenticationOnly && radClient != nil {
+		if err := radClient.SendAccounting(ctx, radiusclient.AcctRequest{
+			Status:           radiusclient.AcctStatusStop,
+			SessionID:        finalSess.AcctSessionID,
+			Username:         finalSess.Username,
+			FramedIPAddress:  firstNonEmpty(virtAddr, finalSess.FramedIP),
+			CallingStationID: finalSess.CallingStationID,
+			ClassHex:         finalSess.ClassHex,
+			SessionTime:      duration,
+			InputOctets:      bytesIn,
+			OutputOctets:     bytesOut,
+			TerminateCause:   "Session-Timeout",
+		}); err != nil {
+			log.Warnf("session-timeout: failed to send Accounting-Stop for %s: %v", finalSess.AcctSessionID, err)
+		}
+	}
+}
+
+// EnforceSessionTimeouts checks active sessions against their exact authorized deadline (StartTime + SessionTimeout),
+// decoupled from InterimSyncSeconds. It returns the sleep duration until the next earliest deadline check (<= 1s
+// when timed sessions are active, or 2s idle when none exist).
+func (p *Plugin) EnforceSessionTimeouts(ctx context.Context) (time.Duration, error) {
+	const (
+		idleSleep = 2 * time.Second
+		maxSleep  = 1 * time.Second
+		minSleep  = 50 * time.Millisecond
+	)
+	cfg, radClient, _, mgmt := p.snapshot()
+	if p.store == nil || mgmt == nil {
+		return idleSleep, nil
+	}
+	active, err := p.store.FindActiveSessions(ctx, "", "", "")
+	if err != nil {
+		return maxSleep, err
+	}
+	now := time.Now().UTC()
+	var expired []store.Session
+	nextWait := idleSleep
+	hasTimed := false
+
+	for _, sess := range active {
+		if sess.SessionTimeout <= 0 || sess.StartTime.IsZero() {
+			continue
+		}
+		hasTimed = true
+		deadline := sess.StartTime.Add(time.Duration(sess.SessionTimeout) * time.Second)
+		rem := deadline.Sub(now)
+		if rem <= 0 {
+			expired = append(expired, sess)
+			continue
+		}
+		if rem < nextWait {
+			nextWait = rem
+		}
+	}
+	if len(expired) > 0 {
+		clients, lerr := mgmt.ListClients(ctx)
+		if lerr != nil {
+			return maxSleep, lerr
+		}
+		for i := range expired {
+			sess := &expired[i]
+			cl := matchSessionToLiveClient(*sess, clients)
+			if cl == nil {
+				continue
+			}
+			p.enforceExpiredClient(ctx, cfg, radClient, mgmt, sess, cl)
+		}
+		nextWait = minSleep
+	}
+	if hasTimed && nextWait > maxSleep {
+		nextWait = maxSleep
+	}
+	if nextWait < minSleep {
+		nextWait = minSleep
+	}
+	return nextWait, nil
+}
+
+// SyncInterimSessions polls OpenVPN Management Interface `status 3`, updates live octets/CIDs in PostgreSQL,
 // enforces Session-Timeout on expired real tunnels (killing ONLY the expired session!), and sends matching
-// RFC 2866 Accounting Interim-Update packets for remaining live tunnels.
+// RFC 2866 Accounting Interim-Update packets ONLY for active sessions whose Accounting-Start has been acknowledged.
 func (p *Plugin) SyncInterimSessions(ctx context.Context) error {
 	cfg, radClient, _, mgmt := p.snapshot()
 	if p.store != nil {
@@ -1130,79 +1464,49 @@ func (p *Plugin) SyncInterimSessions(ctx context.Context) error {
 	}
 
 	for _, cl := range clients {
-		sess, err := p.store.GetActiveSessionByClientID(ctx, cl.RealAddress)
+		// Strictly match ONLY status='active' sessions so SyncInterimSessions can never promote a connecting row
+		// or emit Interim-Update before client-connect finishes Accounting-Start!
+		sess, err := p.store.GetLiveSessionByClientID(ctx, cl.RealAddress)
 		if err != nil || sess == nil {
 			matches, ferr := p.store.FindActiveSessions(ctx, "", cl.Username, cl.VirtualAddress)
 			if ferr == nil && len(matches) > 0 {
 				sess = &matches[0]
 			}
 		}
-		if sess == nil {
+		if sess == nil || sess.Status != store.SessionStatusActive {
 			continue
 		}
 
-		var duration int64
-		if !cl.ConnectedSince.IsZero() {
-			duration = int64(time.Since(cl.ConnectedSince).Seconds())
-		} else if !sess.StartTime.IsZero() {
-			duration = int64(time.Since(sess.StartTime).Seconds())
+		// Anchor active duration at client-connect StartTime (never pre-auth TLS ConnectedSince).
+		var elapsed time.Duration
+		if !sess.StartTime.IsZero() {
+			elapsed = time.Since(sess.StartTime)
+		} else if !cl.ConnectedSince.IsZero() {
+			elapsed = time.Since(cl.ConnectedSince)
 		}
+		duration := int64(elapsed.Seconds())
 		if duration < 0 {
 			duration = 0
 		}
 
-		// Persist OpenVPN CID if newly discovered
+		// Persist OpenVPN CID if newly discovered (strictly without touching status or start_time).
 		if cl.ClientID != "" && sess.OpenVPNCID != cl.ClientID {
 			sess.OpenVPNCID = cl.ClientID
-			_, _ = p.store.StartSession(ctx, sess)
+			_ = p.store.UpdateSessionOpenVPNCID(ctx, sess.AcctSessionID, cl.ClientID)
 		}
 
 		// Enforce Session-Timeout on the real live tunnel!
-		if sess.SessionTimeout > 0 && duration >= int64(sess.SessionTimeout) {
-			log.Infof("session-timeout: session %s for user %q reached %ds >= %ds; disconnecting live tunnel",
-				sess.AcctSessionID, sess.Username, duration, sess.SessionTimeout)
-			killed, kerr := mgmt.DisconnectClient(ctx, cl.ClientID, sess.Username, cl.RealAddress, cl.VirtualAddress)
-			if kerr != nil || killed == 0 {
-				log.Warnf("session-timeout: failed to disconnect expired tunnel %s (%s): killed=%d err=%v",
-					sess.AcctSessionID, sess.Username, killed, kerr)
-				_ = p.store.UpdateSessionInterim(ctx, sess.AcctSessionID, cl.VirtualAddress, duration, cl.BytesReceived, cl.BytesSent)
-				continue
-			}
-			// Require positive evidence of closure before marking session stopped or sending Accounting-Stop!
-			verifyErr := openvpn.ConfirmClientClosed(ctx, mgmt, openvpn.ClientTarget{
-				ClientID:       cl.ClientID,
-				RealAddress:    cl.RealAddress,
-				VirtualAddress: cl.VirtualAddress,
-				Username:       sess.Username,
-			}, 3, 35*time.Millisecond)
-			if verifyErr != nil {
-				log.Warnf("session-timeout: closure unconfirmed for expired tunnel %s (%s): %v",
-					sess.AcctSessionID, sess.Username, verifyErr)
-				_ = p.store.UpdateSessionInterim(ctx, sess.AcctSessionID, cl.VirtualAddress, duration, cl.BytesReceived, cl.BytesSent)
-				continue
-			}
-			_ = p.store.StopSession(ctx, sess.AcctSessionID, duration, cl.BytesReceived, cl.BytesSent, "Session-Timeout")
-			if cfg.Radius.Enabled && !cfg.Radius.AuthenticationOnly && radClient != nil {
-				if err := radClient.SendAccounting(ctx, radiusclient.AcctRequest{
-					Status:           radiusclient.AcctStatusStop,
-					SessionID:        sess.AcctSessionID,
-					Username:         sess.Username,
-					FramedIPAddress:  firstNonEmpty(cl.VirtualAddress, sess.FramedIP),
-					CallingStationID: sess.CallingStationID,
-					ClassHex:         sess.ClassHex,
-					SessionTime:      duration,
-					InputOctets:      cl.BytesReceived,
-					OutputOctets:     cl.BytesSent,
-					TerminateCause:   "Session-Timeout",
-				}); err != nil {
-					log.Warnf("session-timeout: failed to send Accounting-Stop for %s: %v", sess.AcctSessionID, err)
-				}
-			}
+		if sess.SessionTimeout > 0 && elapsed >= time.Duration(sess.SessionTimeout)*time.Second {
+			p.enforceExpiredClient(ctx, cfg, radClient, mgmt, sess, &cl)
 			continue
 		}
 
 		_ = p.store.UpdateSessionInterim(ctx, sess.AcctSessionID, cl.VirtualAddress, duration, cl.BytesReceived, cl.BytesSent)
 
+		// Never transmit Interim-Update before Accounting-Start has been acknowledged by Accounting-Response!
+		if sess.AcctStartPending {
+			continue
+		}
 		if cfg.Radius.Enabled && !cfg.Radius.AuthenticationOnly && radClient != nil {
 			if err := radClient.SendAccounting(ctx, radiusclient.AcctRequest{
 				Status:           radiusclient.AcctStatusInterimUpdate,

@@ -73,7 +73,7 @@ type Config struct {
 	SetupCompleted    bool             `json:"SetupCompleted"`
 	LogFile           string           `json:"LogFile"`
 	LogLevel          string           `json:"LogLevel"`
-	AuthPolicy        string           `json:"AuthPolicy"`        // "radius_only" (strict no LDAP/local fallback) or "chain" (uses AuthOrder)
+	AuthPolicy        string           `json:"AuthPolicy"`        // "radius_only", "local_only", "ldap_only", or "chain"
 	AuthOrder         []string         `json:"AuthOrder"`         // Ordered backends when AuthPolicy == "chain": e.g. ["radius", "ldap", "local"]
 	RequirePortalUser bool             `json:"RequirePortalUser"` // If true, user must exist and have status='active' in Portal
 	Database          DatabaseConfig   `json:"-"`                 // Populated only from DATABASE_URL env var
@@ -393,22 +393,57 @@ func (c *Config) RedactedCopy() Config {
 	return *cp
 }
 
+// NormalizeAuthPolicy normalizes AuthPolicy and enforces its effective AuthOrder.
+// Supported policies:
+//   - "radius_only": strict external RADIUS only (zero LDAP or local DB fallback)
+//   - "local_only":  strict PostgreSQL local user database only (zero RADIUS or LDAP calls)
+//   - "ldap_only":   strict LDAP/AD/OpenLDAP directory bind only (zero RADIUS or local fallback)
+//   - "chain":       ordered multi-backend evaluation using order (default: radius, ldap, local)
+func NormalizeAuthPolicy(policy string, order []string) (string, []string) {
+	p := strings.ToLower(strings.TrimSpace(policy))
+	switch p {
+	case "radius_only":
+		return "radius_only", []string{"radius"}
+	case "local_only":
+		return "local_only", []string{"local"}
+	case "ldap_only":
+		return "ldap_only", []string{"ldap"}
+	case "chain":
+		var clean []string
+		for _, item := range order {
+			tok := strings.ToLower(strings.TrimSpace(item))
+			switch tok {
+			case "radius", "ldap", "local":
+				clean = append(clean, tok)
+			case "openldap", "ad":
+				clean = append(clean, "ldap")
+			}
+		}
+		if len(clean) == 0 {
+			clean = []string{"radius", "ldap", "local"}
+		}
+		return "chain", clean
+	default:
+		if len(order) == 1 {
+			switch strings.ToLower(strings.TrimSpace(order[0])) {
+			case "local":
+				return "local_only", []string{"local"}
+			case "ldap", "openldap", "ad":
+				return "ldap_only", []string{"ldap"}
+			case "radius":
+				return "radius_only", []string{"radius"}
+			}
+		}
+		if len(order) > 0 {
+			return NormalizeAuthPolicy("chain", order)
+		}
+		return "radius_only", []string{"radius"}
+	}
+}
+
 // ApplyDefaults fills empty config fields with safe defaults.
 func ApplyDefaults(cfg *Config) {
-	if cfg.AuthPolicy == "" {
-		if len(cfg.AuthOrder) == 1 && strings.EqualFold(cfg.AuthOrder[0], "radius") {
-			cfg.AuthPolicy = "radius_only"
-		} else if len(cfg.AuthOrder) > 0 {
-			cfg.AuthPolicy = "chain"
-		} else {
-			cfg.AuthPolicy = "radius_only"
-		}
-	}
-	if cfg.AuthPolicy == "radius_only" {
-		cfg.AuthOrder = []string{"radius"}
-	} else if len(cfg.AuthOrder) == 0 {
-		cfg.AuthOrder = []string{"radius", "ldap", "local"}
-	}
+	cfg.AuthPolicy, cfg.AuthOrder = NormalizeAuthPolicy(cfg.AuthPolicy, cfg.AuthOrder)
 	if cfg.LogLevel == "" {
 		cfg.LogLevel = "info"
 	}

@@ -201,6 +201,9 @@ func TestPhoneWaitRadiusOnlyDeferredAndSessionTimeoutEnforcement(t *testing.T) {
 		AcctSessionID: "sess-carol-ok", ClientID: "198.51.100.21:45002", Username: "carol", FramedIP: "10.8.0.78", SessionTimeout: 3600,
 	})
 
+	if aliceLive, err := st.GetLiveSessionByClientID(ctx, "198.51.100.20:45001"); err == nil && aliceLive != nil {
+		st.SetSessionStartTime(aliceLive.AcctSessionID, time.Now().UTC().Add(-30*time.Second))
+	}
 	mgmt.clients = []openvpn.ClientInfo{
 		{ClientID: "7", Username: "alice", CommonName: "alice", RealAddress: "198.51.100.20:45001", VirtualAddress: "10.8.0.77", BytesReceived: 50000, BytesSent: 90000, ConnectedSince: time.Now().Add(-30 * time.Second)},
 		{ClientID: "8", Username: "carol", CommonName: "carol", RealAddress: "198.51.100.21:45002", VirtualAddress: "10.8.0.78", BytesReceived: 12000, BytesSent: 24000, ConnectedSince: time.Now().Add(-5 * time.Second)},
@@ -500,6 +503,7 @@ func TestSessionTimeoutRequiresPositiveClosureEvidence(t *testing.T) {
 		AcctSessionID: "sess-exp", OpenVPNCID: "31", ClientID: "198.51.100.31:50001",
 		Username: "alice", FramedIP: "10.8.0.31", SessionTimeout: 10,
 	})
+	st.SetSessionStartTime("sess-exp", time.Now().UTC().Add(-30*time.Second))
 	_, _ = st.StartSession(ctx, &store.Session{
 		AcctSessionID: "sess-ok", OpenVPNCID: "32", ClientID: "198.51.100.32:50002",
 		Username: "carol", FramedIP: "10.8.0.32", SessionTimeout: 3600,
@@ -514,6 +518,7 @@ func TestSessionTimeoutRequiresPositiveClosureEvidence(t *testing.T) {
 		},
 	}
 	p := New(cfg, st, rad, nil, mgmt)
+	p.SetClosureVerifyPolicy(3, 15*time.Millisecond)
 	if err := p.SyncInterimSessions(ctx); err != nil {
 		t.Fatalf("SyncInterimSessions: %v", err)
 	}
@@ -535,6 +540,7 @@ func TestSessionTimeoutRequiresPositiveClosureEvidence(t *testing.T) {
 		},
 	}
 	p2 := New(cfg, st, rad, nil, mgmt2)
+	p2.SetClosureVerifyPolicy(3, 15*time.Millisecond)
 	if err := p2.SyncInterimSessions(ctx); err != nil {
 		t.Fatalf("SyncInterimSessions (failList): %v", err)
 	}
@@ -1014,4 +1020,396 @@ func TestLDAPOnlyDeferredTunnelEstablishmentRejectionsAndRadiusOnlyIsolation(t *
 	if ldapStub.calls.Load() != beforeCalls {
 		t.Fatalf("radius_only MUST NEVER invoke LDAP (before=%d after=%d)", beforeCalls, ldapStub.calls.Load())
 	}
+}
+
+type barrierRadius struct {
+	mu            sync.Mutex
+	accts         []radiusclient.AcctRequest
+	startEntered  chan struct{}
+	releaseStart  chan struct{}
+	startOnce     sync.Once
+	blockOnStart  bool
+	sessionTimout int
+}
+
+func (b *barrierRadius) Authenticate(_ context.Context, _ radiusclient.AuthRequest) (*radiusclient.AuthResponse, error) {
+	return &radiusclient.AuthResponse{Accepted: true, SessionTimeout: b.sessionTimout}, nil
+}
+
+func (b *barrierRadius) SendAccounting(_ context.Context, req radiusclient.AcctRequest) error {
+	if b.blockOnStart && req.Status == radiusclient.AcctStatusStart {
+		b.startOnce.Do(func() { close(b.startEntered) })
+		<-b.releaseStart
+	}
+	b.mu.Lock()
+	b.accts = append(b.accts, req)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *barrierRadius) snapshot() []radiusclient.AcctRequest {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cp := make([]radiusclient.AcctRequest, len(b.accts))
+	copy(cp, b.accts)
+	return cp
+}
+
+type delayedTeardownMgmt struct {
+	mu            sync.Mutex
+	clients       []openvpn.ClientInfo
+	kills         int
+	directKills   []string
+	closeOnDirect bool
+	removeAfter   time.Duration
+	removeAt      time.Time
+	listErr       error
+}
+
+func (m *delayedTeardownMgmt) ListClients(_ context.Context) ([]openvpn.ClientInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
+	if !m.removeAt.IsZero() && time.Now().After(m.removeAt) {
+		var kept []openvpn.ClientInfo
+		for _, cl := range m.clients {
+			if cl.Username != "expiring-alice" {
+				kept = append(kept, cl)
+			}
+		}
+		m.clients = kept
+	}
+	cp := make([]openvpn.ClientInfo, len(m.clients))
+	copy(cp, m.clients)
+	return cp, nil
+}
+
+func (m *delayedTeardownMgmt) DisconnectClient(_ context.Context, cid, user, realAddr, virtAddr string) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.kills++
+	if m.removeAfter > 0 {
+		m.removeAt = time.Now().Add(m.removeAfter)
+		return 1, nil
+	}
+	var kept []openvpn.ClientInfo
+	killed := 0
+	for _, cl := range m.clients {
+		if (cid != "" && cl.ClientID == cid) || (realAddr != "" && cl.RealAddress == realAddr) {
+			killed++
+			continue
+		}
+		kept = append(kept, cl)
+	}
+	m.clients = kept
+	return killed, nil
+}
+
+func (m *delayedTeardownMgmt) KillByTarget(_ context.Context, target string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.directKills = append(m.directKills, target)
+	if m.closeOnDirect {
+		var kept []openvpn.ClientInfo
+		for _, cl := range m.clients {
+			if cl.RealAddress != target {
+				kept = append(kept, cl)
+			}
+		}
+		m.clients = kept
+	}
+	return nil
+}
+
+func TestSessionTimeoutEnforcedAtExactDeadlineIndependentOfInterimTimer(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	cfg := config.DefaultConfig()
+	cfg.Radius.Enabled = true
+	cfg.Radius.AuthenticationOnly = false
+	cfg.OpenVPN.InterimSyncSeconds = 20 // Unaligned 20s interim timer MUST NOT delay expiry!
+
+	rad := &barrierRadius{sessionTimout: 2}
+	now := time.Now().UTC()
+	mgmt := &delayedTeardownMgmt{
+		clients: []openvpn.ClientInfo{
+			{ClientID: "10", Username: "expiring-alice", CommonName: "expiring-alice", RealAddress: "198.51.100.10:51001", VirtualAddress: "10.8.0.10", ConnectedSince: now.Add(-45 * time.Second)},
+			{ClientID: "11", Username: "unaffected-bob", CommonName: "unaffected-bob", RealAddress: "198.51.100.11:51002", VirtualAddress: "10.8.0.11", ConnectedSince: now.Add(-10 * time.Second)},
+		},
+	}
+	p := New(cfg, st, rad, nil, mgmt)
+	p.SetClosureVerifyPolicy(10, 15*time.Millisecond)
+
+	// Start active sessions: alice has 45s pre-connect offset on ConnectedSince but only 0.2s elapsed since activation!
+	_, _ = st.StartSession(ctx, &store.Session{
+		AcctSessionID: "sess-alice-exact", OpenVPNCID: "10", ClientID: "198.51.100.10:51001",
+		Username: "expiring-alice", FramedIP: "10.8.0.10", SessionTimeout: 2,
+	})
+	st.SetSessionStartTime("sess-alice-exact", now.Add(-200*time.Millisecond))
+	_, _ = st.StartSession(ctx, &store.Session{
+		AcctSessionID: "sess-bob-long", OpenVPNCID: "11", ClientID: "198.51.100.11:51002",
+		Username: "unaffected-bob", FramedIP: "10.8.0.11", SessionTimeout: 3600,
+	})
+
+	// 1. Before authorized deadline (despite ConnectedSince = -45s >> 2s!), alice MUST stay connected!
+	wait, err := p.EnforceSessionTimeouts(ctx)
+	if err != nil {
+		t.Fatalf("EnforceSessionTimeouts before deadline failed: %v", err)
+	}
+	if wait > 1*time.Second {
+		t.Fatalf("expected deadline wakeup <= 1s, got %v", wait)
+	}
+	if s, _ := st.GetSessionByAcctID(ctx, "sess-alice-exact"); s.Status != store.SessionStatusActive {
+		t.Fatalf("handshake time before client-connect must not prematurely expire alice, got %s", s.Status)
+	}
+
+	// 2. Once StartTime + SessionTimeout elapses (still far before InterimSyncSeconds=20!), alice disconnects immediately
+	//    and bob remains unaffected!
+	st.SetSessionStartTime("sess-alice-exact", time.Now().UTC().Add(-2050*time.Millisecond))
+	if _, err := p.EnforceSessionTimeouts(ctx); err != nil {
+		t.Fatalf("EnforceSessionTimeouts at deadline failed: %v", err)
+	}
+	sAlice, _ := st.GetSessionByAcctID(ctx, "sess-alice-exact")
+	if sAlice.Status != store.SessionStatusStopped || sAlice.TerminateCause != "Session-Timeout" {
+		t.Fatalf("expected alice stopped with Session-Timeout, got %+v", sAlice)
+	}
+	sBob, _ := st.GetSessionByAcctID(ctx, "sess-bob-long")
+	if sBob.Status != store.SessionStatusActive {
+		t.Fatalf("expected bob unaffected and active, got %+v", sBob)
+	}
+	rem, _ := mgmt.ListClients(ctx)
+	if len(rem) != 1 || rem[0].Username != "unaffected-bob" {
+		t.Fatalf("expected only bob left in management list, got %+v", rem)
+	}
+	foundStop := false
+	for _, a := range rad.snapshot() {
+		if a.SessionID == "sess-alice-exact" && a.Status == radiusclient.AcctStatusStop && a.TerminateCause == "Session-Timeout" {
+			foundStop = true
+		}
+		if a.SessionID == "sess-bob-long" && a.Status == radiusclient.AcctStatusStop {
+			t.Fatalf("must never send Stop for unaffected bob: %+v", a)
+		}
+	}
+	if !foundStop {
+		t.Fatalf("expected Accounting-Stop(Session-Timeout) for alice, got %+v", rad.snapshot())
+	}
+}
+
+func TestSessionTimeoutDelayedTeardownNoPrematureStopAndSingleStopCause(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	cfg := config.DefaultConfig()
+	cfg.Radius.Enabled = true
+	cfg.Radius.AuthenticationOnly = false
+
+	rad := &barrierRadius{}
+	// Simulate OpenVPN 2.6.14 client-kill delayed exit (still listed for 100ms, then closed cleanly on targeted kill fallback)
+	mgmt := &delayedTeardownMgmt{
+		closeOnDirect: true,
+		removeAfter:   10 * time.Second,
+		clients: []openvpn.ClientInfo{
+			{ClientID: "20", Username: "expiring-alice", CommonName: "expiring-alice", RealAddress: "198.51.100.20:51001", VirtualAddress: "10.8.0.20"},
+			{ClientID: "21", Username: "unaffected-bob", CommonName: "unaffected-bob", RealAddress: "198.51.100.21:51002", VirtualAddress: "10.8.0.21"},
+		},
+	}
+	p := New(cfg, st, rad, nil, mgmt)
+	p.SetClosureVerifyPolicy(10, 15*time.Millisecond)
+
+	_, _ = st.StartSession(ctx, &store.Session{
+		AcctSessionID: "sess-delay", OpenVPNCID: "20", ClientID: "198.51.100.20:51001",
+		Username: "expiring-alice", FramedIP: "10.8.0.20", SessionTimeout: 2,
+	})
+	st.SetSessionStartTime("sess-delay", time.Now().UTC().Add(-3*time.Second))
+	_, _ = st.StartSession(ctx, &store.Session{
+		AcctSessionID: "sess-bob", OpenVPNCID: "21", ClientID: "198.51.100.21:51002",
+		Username: "unaffected-bob", FramedIP: "10.8.0.21", SessionTimeout: 3600,
+	})
+
+	// Run EnforceSessionTimeouts concurrently with HandleDisconnect (simulating OpenVPN --client-disconnect firing mid-teardown)
+	t.Setenv("untrusted_ip", "198.51.100.20")
+	t.Setenv("untrusted_port", "51001")
+	t.Setenv("username", "expiring-alice")
+	t.Setenv("ifconfig_pool_remote_ip", "10.8.0.20")
+	t.Setenv("time_duration", "3")
+	t.Setenv("bytes_received", "2048")
+	t.Setenv("bytes_sent", "4096")
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = p.EnforceSessionTimeouts(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(15 * time.Millisecond)
+		_ = p.HandleDisconnect(ctx)
+	}()
+	wg.Wait()
+
+	sAlice, _ := st.GetSessionByAcctID(ctx, "sess-delay")
+	if sAlice.Status != store.SessionStatusStopped || sAlice.TerminateCause != "Session-Timeout" {
+		t.Fatalf("expected TerminateCause=Session-Timeout (never mislabeled User-Request), got %+v", sAlice)
+	}
+	sBob, _ := st.GetSessionByAcctID(ctx, "sess-bob")
+	if sBob.Status != store.SessionStatusActive {
+		t.Fatalf("expected bob unaffected, got %+v", sBob)
+	}
+	stopCount := 0
+	for _, a := range rad.snapshot() {
+		if a.SessionID == "sess-delay" && a.Status == radiusclient.AcctStatusStop {
+			stopCount++
+			if a.TerminateCause != "Session-Timeout" {
+				t.Fatalf("Accounting-Stop must carry Session-Timeout, got %+v", a)
+			}
+		}
+	}
+	if stopCount != 1 {
+		t.Fatalf("expected EXACTLY ONE Accounting-Stop for sess-delay, got %d (%+v)", stopCount, rad.snapshot())
+	}
+}
+
+func TestAccountingStartStrictlyPrecedesInterimAcrossSyncTickRaces(t *testing.T) {
+	ctx := context.Background()
+
+	// Subtest A: SyncInterimSessions ticks BEFORE HandleConnect finishes startup (window 2A)
+	t.Run("SyncTickBeforeHandleConnect", func(t *testing.T) {
+		st := store.NewMemoryStore()
+		cfg := config.DefaultConfig()
+		cfg.AuthPolicy = "radius_only"
+		cfg.Radius.Enabled = true
+		cfg.Radius.AuthenticationOnly = false
+
+		rad := &barrierRadius{sessionTimout: 120}
+		now := time.Now().UTC()
+		mgmt := &delayedTeardownMgmt{
+			clients: []openvpn.ClientInfo{
+				{ClientID: "1", Username: "otp-alice", CommonName: "otp-alice", RealAddress: "198.51.100.41:51194", VirtualAddress: "10.8.0.41", ConnectedSince: now.Add(-1 * time.Second), BytesReceived: 1200, BytesSent: 1800},
+				{ClientID: "2", Username: "active-bob", CommonName: "active-bob", RealAddress: "198.51.100.42:51194", VirtualAddress: "10.8.0.42", ConnectedSince: now.Add(-60 * time.Second), BytesReceived: 5000, BytesSent: 9000},
+			},
+		}
+		p := New(cfg, st, rad, nil, mgmt)
+		_, _ = st.StartSession(ctx, &store.Session{
+			AcctSessionID: "sess-bob-live", OpenVPNCID: "2", ClientID: "198.51.100.42:51194",
+			Username: "active-bob", FramedIP: "10.8.0.42", SessionTimeout: 3600,
+		})
+
+		tmp := t.TempDir()
+		cred := filepath.Join(tmp, "cred-otp")
+		_ = os.WriteFile(cred, []byte("otp-alice\nValidOTP!1\n"), 0600)
+		t.Setenv("untrusted_ip", "198.51.100.41")
+		t.Setenv("untrusted_port", "51194")
+		t.Setenv("username", "otp-alice")
+		t.Setenv("ifconfig_pool_remote_ip", "10.8.0.41")
+
+		// 1. Auth commits connecting row for otp-alice
+		if dec := p.EvaluateAuth(ctx, cred); !dec.Accepted {
+			t.Fatalf("expected otp-alice accepted")
+		}
+		// 2. SyncInterimSessions ticks BEFORE HandleConnect runs!
+		if err := p.SyncInterimSessions(ctx); err != nil {
+			t.Fatalf("pre-connect SyncInterimSessions: %v", err)
+		}
+		// Verify otp-alice stayed connecting (not promoted!) and received ZERO Interim-Update
+		connRows, _ := st.ListSessions(ctx, store.SessionFilter{Username: "otp-alice", Status: store.SessionStatusConnecting})
+		if len(connRows) != 1 {
+			t.Fatalf("otp-alice must remain connecting until HandleConnect, got %+v", connRows)
+		}
+		// 3. HandleConnect runs and sends Start
+		if err := p.HandleConnect(ctx, filepath.Join(tmp, "ccd")); err != nil {
+			t.Fatalf("HandleConnect: %v", err)
+		}
+		// 4. Next SyncInterimSessions tick sends Interim-Update for both otp-alice and active-bob
+		if err := p.SyncInterimSessions(ctx); err != nil {
+			t.Fatalf("post-connect SyncInterimSessions: %v", err)
+		}
+		// 5. Disconnect otp-alice
+		t.Setenv("bytes_received", "4096")
+		t.Setenv("bytes_sent", "8192")
+		t.Setenv("time_duration", "25")
+		if err := p.HandleDisconnect(ctx); err != nil {
+			t.Fatalf("HandleDisconnect: %v", err)
+		}
+
+		var aliceSeq []string
+		var aliceSID string
+		bobInterims := 0
+		for _, a := range rad.snapshot() {
+			if a.Username == "otp-alice" {
+				if aliceSID == "" {
+					aliceSID = a.SessionID
+				} else if a.SessionID != aliceSID {
+					t.Fatalf("mismatched Acct-Session-Id for otp-alice: %s vs %s", aliceSID, a.SessionID)
+				}
+				aliceSeq = append(aliceSeq, string(a.Status))
+			} else if a.Username == "active-bob" && a.Status == radiusclient.AcctStatusInterimUpdate {
+				bobInterims++
+			}
+		}
+		if len(aliceSeq) != 3 || aliceSeq[0] != "start" || aliceSeq[1] != "interim" || aliceSeq[2] != "stop" {
+			t.Fatalf("expected strictly [start interim stop] for otp-alice, got %v", aliceSeq)
+		}
+		if bobInterims != 2 {
+			t.Fatalf("expected unaffected active-bob to receive 2 Interim-Updates, got %d", bobInterims)
+		}
+	})
+
+	// Subtest B: SyncInterimSessions ticks WHILE HandleConnect's Start packet is in-flight (window 2B)
+	t.Run("SyncTickWhileStartInFlight", func(t *testing.T) {
+		st := store.NewMemoryStore()
+		cfg := config.DefaultConfig()
+		cfg.AuthPolicy = "radius_only"
+		cfg.Radius.Enabled = true
+		cfg.Radius.AuthenticationOnly = false
+
+		rad := &barrierRadius{
+			sessionTimout: 120,
+			blockOnStart:  true,
+			startEntered:  make(chan struct{}),
+			releaseStart:  make(chan struct{}),
+		}
+		mgmt := &delayedTeardownMgmt{
+			clients: []openvpn.ClientInfo{
+				{ClientID: "9", Username: "otp-race", CommonName: "otp-race", RealAddress: "198.51.100.49:51194", VirtualAddress: "10.8.0.49", ConnectedSince: time.Now().UTC()},
+			},
+		}
+		p := New(cfg, st, rad, nil, mgmt)
+
+		tmp := t.TempDir()
+		cred := filepath.Join(tmp, "cred-race")
+		_ = os.WriteFile(cred, []byte("otp-race\nValidOTP!1\n"), 0600)
+		t.Setenv("untrusted_ip", "198.51.100.49")
+		t.Setenv("untrusted_port", "51194")
+		t.Setenv("username", "otp-race")
+		t.Setenv("ifconfig_pool_remote_ip", "10.8.0.49")
+
+		_ = p.EvaluateAuth(ctx, cred)
+
+		connectDone := make(chan error, 1)
+		go func() {
+			connectDone <- p.HandleConnect(ctx, filepath.Join(tmp, "ccd-race"))
+		}()
+		<-rad.startEntered
+		// While Start is in-flight (AcctStartPending == true), SyncInterimSessions MUST NOT emit Interim-Update!
+		if err := p.SyncInterimSessions(ctx); err != nil {
+			t.Fatalf("SyncInterimSessions mid-Start: %v", err)
+		}
+		close(rad.releaseStart)
+		if err := <-connectDone; err != nil {
+			t.Fatalf("HandleConnect failed: %v", err)
+		}
+		// Now Start is acknowledged -> next tick sends Interim-Update!
+		if err := p.SyncInterimSessions(ctx); err != nil {
+			t.Fatalf("SyncInterimSessions post-Start: %v", err)
+		}
+		var seq []string
+		for _, a := range rad.snapshot() {
+			seq = append(seq, string(a.Status))
+		}
+		if len(seq) != 2 || seq[0] != "start" || seq[1] != "interim" {
+			t.Fatalf("expected strictly [start interim] across in-flight Start race, got %v", seq)
+		}
+	})
 }

@@ -9,10 +9,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/sirupsen/logrus"
@@ -22,6 +26,7 @@ import (
 	secretbox "gss.co.id/ovpn-radius/internal/crypto"
 	"gss.co.id/ovpn-radius/internal/openvpn"
 	"gss.co.id/ovpn-radius/internal/pki"
+	"gss.co.id/ovpn-radius/internal/plugin"
 	radiusclient "gss.co.id/ovpn-radius/internal/radius"
 	"gss.co.id/ovpn-radius/internal/store"
 )
@@ -1017,5 +1022,156 @@ func TestSearchPartialPreservesDraftsFailedOverviewAndTruthfulDisconnects(t *tes
 	})
 	if !strings.Contains(ovDiscHTML, "alert-error") || !strings.Contains(ovDiscHTML, "Disconnect not confirmed") {
 		t.Fatalf("expected truthful disconnect error banner on overview, got %s", ovDiscHTML)
+	}
+}
+
+type spyRadiusPortal struct {
+	authCalls atomic.Int32
+}
+
+func (s *spyRadiusPortal) Authenticate(_ context.Context, _ radiusclient.AuthRequest) (*radiusclient.AuthResponse, error) {
+	s.authCalls.Add(1)
+	return &radiusclient.AuthResponse{Accepted: false, Code: "Access-Reject", ReplyMessage: "denied"}, nil
+}
+
+func (s *spyRadiusPortal) SendAccounting(_ context.Context, _ radiusclient.AcctRequest) error {
+	return nil
+}
+
+func TestLocalOnlyDatabaseLoginSetupLifecycleAndIsolation(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	cfg := config.DefaultConfig()
+	cfg.SetupCompleted = false
+	box, err := secretbox.New("test-local-only-master-key-0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(cfg, st, box, nil, pki.NewManager(cfg.PKI, cfg.OpenVPN, st))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	jar, _ := cookiejar.New(nil)
+	cli := &http.Client{Jar: jar, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+
+	// 1. Complete first-run setup in local_only mode (no external RADIUS/LDAP server, blank DAS secret auto-generated!)
+	form := url.Values{
+		"wizard_mode":            {"1"},
+		"wizard_step":            {"4"},
+		"wizard_confirmed":       {"1"},
+		"admin_username":         {"ops-admin"},
+		"admin_password":         {"StrongAdmin!2026"},
+		"admin_password_confirm": {"StrongAdmin!2026"},
+		"nas_identifier":         {"ovpn-local-01"},
+		"nas_ip":                 {"127.0.0.1"},
+		"auth_policy":            {"local_only"},
+		"das_enabled":            {"on"},
+		"das_listen_addr":        {"127.0.0.1:3799"},
+		"ovpn_mgmt_network":      {"tcp"},
+		"ovpn_mgmt_addr":         {"127.0.0.1:7505"},
+		"ovpn_remote_host":       {"vpn.example.com"},
+		"ovpn_remote_port":       {"1194"},
+		"ovpn_proto":             {"udp"},
+		"pki_algorithm":          {"ML-DSA-65"},
+		"ovpn_tls_groups":        {"X25519MLKEM768:SecP256r1MLKEM768:X25519"},
+	}
+	resp, err := cli.PostForm(ts.URL+"/setup", form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("expected 303 after local_only wizard setup, got %d", resp.StatusCode)
+	}
+
+	savedCfg := srv.getConfig()
+	if savedCfg.AuthPolicy != "local_only" || len(savedCfg.AuthOrder) != 1 || savedCfg.AuthOrder[0] != "local" {
+		t.Fatalf("expected local_only policy/order saved, got policy=%q order=%v", savedCfg.AuthPolicy, savedCfg.AuthOrder)
+	}
+	if savedCfg.Radius.Enabled {
+		t.Fatalf("expected Radius.Enabled=false in local_only mode")
+	}
+	if savedCfg.Radius.Disconnect.Secret == "" || len(savedCfg.Radius.Disconnect.AllowedClients) == 0 {
+		t.Fatalf("expected auto-generated local DAS secret and 127.0.0.1 allowlist, got %+v", savedCfg.Radius.Disconnect)
+	}
+
+	// 2. Create a local VPN user via UI with Static IP & Session-Timeout
+	resp, err = cli.PostForm(ts.URL+"/ui/users", url.Values{
+		"username":        {"alice-local"},
+		"auth_source":     {"local"},
+		"password":        {"LocalVPNPass!2026"},
+		"framed_ip":       {"10.8.0.77"},
+		"session_timeout": {"1800"},
+		"max_sessions":    {"1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(bodyBytes), "alice-local") {
+		t.Fatalf("expected alice-local created in UI, got %s", string(bodyBytes))
+	}
+
+	// 3. Test live local DB login self-test endpoint (accept & reject, never echoing password!)
+	testPost := func(u, pw string) string {
+		r, err := cli.PostForm(ts.URL+"/ui/users/test-auth", url.Values{"username": {u}, "password": {pw}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		b, _ := io.ReadAll(r.Body)
+		return string(b)
+	}
+	okHTML := testPost("alice-local", "LocalVPNPass!2026")
+	if !strings.Contains(okHTML, "Accepted local user") || !strings.Contains(okHTML, "10.8.0.77") || strings.Contains(okHTML, "LocalVPNPass!2026") {
+		t.Fatalf("unexpected local login OK response: %s", okHTML)
+	}
+	badHTML := testPost("alice-local", "WrongPass!999")
+	if !strings.Contains(badHTML, "Denied") || strings.Contains(badHTML, "WrongPass!999") {
+		t.Fatalf("unexpected local login denied response: %s", badHTML)
+	}
+
+	// 4. Verify OpenVPN plugin auth + connect + disconnect works with zero RADIUS/LDAP calls
+	radSpy := &spyRadiusPortal{}
+	p := plugin.New(savedCfg, st, radSpy, nil, nil)
+	tmp := t.TempDir()
+	credOK := filepath.Join(tmp, "cred-ok")
+	_ = os.WriteFile(credOK, []byte("alice-local\nLocalVPNPass!2026\n"), 0600)
+	t.Setenv("untrusted_ip", "198.51.100.77")
+	t.Setenv("untrusted_port", "51194")
+	t.Setenv("username", "alice-local")
+	t.Setenv("ifconfig_pool_remote_ip", "10.8.0.77")
+	dec := p.EvaluateAuth(ctx, credOK)
+	if !dec.Accepted || dec.AuthSource != "local" || dec.FramedIP != "10.8.0.77" || dec.SessionTimeout != 1800 {
+		t.Fatalf("expected local_only EvaluateAuth accepted with policy, got %+v", dec)
+	}
+	if radSpy.authCalls.Load() != 0 {
+		t.Fatalf("local_only MUST NEVER invoke RADIUS")
+	}
+	if err := p.HandleConnect(ctx, filepath.Join(tmp, "ccd")); err != nil {
+		t.Fatalf("HandleConnect local_only failed: %v", err)
+	}
+	if active, _ := st.FindActiveSessions(ctx, "", "alice-local", "10.8.0.77"); len(active) != 1 || active[0].AuthSource != "local" {
+		t.Fatalf("expected active local session, got %+v", active)
+	}
+	if err := p.HandleDisconnect(ctx); err != nil {
+		t.Fatalf("HandleDisconnect local_only failed: %v", err)
+	}
+
+	// 5. Verify disabled local user is denied and radius_only rejects local passwords completely
+	uRow, _ := st.GetUserByUsername(ctx, "alice-local")
+	_, _ = st.SetUserStatus(ctx, uRow.ID, store.UserStatusDisabled)
+	if d := p.EvaluateAuth(ctx, credOK); d.Accepted {
+		t.Fatalf("disabled local user must be denied")
+	}
+	_, _ = st.SetUserStatus(ctx, uRow.ID, store.UserStatusActive)
+	radOnlyCfg := savedCfg.Clone()
+	radOnlyCfg.AuthPolicy = "radius_only"
+	radOnlyCfg.AuthOrder = []string{"local"}
+	radOnlyCfg.Radius.Enabled = true
+	pRad := plugin.New(radOnlyCfg, st, radSpy, nil, nil)
+	if d := pRad.EvaluateAuth(ctx, credOK); d.Accepted {
+		t.Fatalf("radius_only MUST reject local database credentials")
 	}
 }

@@ -149,58 +149,70 @@
           </label>
           <label>Authentication policy
             <select name="auth_policy" data-auth-policy-select>
-              <option value="radius_only" {{if eq .Config.AuthPolicy "radius_only"}}selected{{end}}>RADIUS only (no LDAP or local fallback)</option>
-              <option value="chain" {{if eq .Config.AuthPolicy "chain"}}selected{{end}}>Ordered chain (RADIUS / LDAP / Local)</option>
+              <option value="radius_only" {{if eq .Config.AuthPolicy "radius_only"}}selected{{end}}>RADIUS only (external MFA / push / code, no fallback)</option>
+              <option value="local_only" {{if eq .Config.AuthPolicy "local_only"}}selected{{end}}>Local Database only (PostgreSQL users &amp; passwords)</option>
+              <option value="ldap_only" {{if eq .Config.AuthPolicy "ldap_only"}}selected{{end}}>LDAP / AD / OpenLDAP only (no fallback)</option>
+              <option value="chain" {{if eq .Config.AuthPolicy "chain"}}selected{{end}}>Ordered chain (RADIUS / LDAP / Local Database)</option>
             </select>
           </label>
           <label data-chain-only {{if ne .Config.AuthPolicy "chain"}}hidden{{end}}>Ordered chain sequence
             <input type="text" name="auth_order" value="{{join .Config.AuthOrder ","}}" placeholder="radius,ldap,local">
-            <span class="field-hint">Evaluated left-to-right only when Ordered chain is active.</span>
+            <span class="pill-bar" style="margin-top:6px">
+              <button type="button" class="pill" data-preset-chain="radius,local">RADIUS → Local</button>
+              <button type="button" class="pill" data-preset-chain="ldap,local">LDAP → Local</button>
+              <button type="button" class="pill" data-preset-chain="radius,ldap,local">All 3</button>
+            </span>
           </label>
-          <label>MFA experience
+          <div class="alert alert-info full" data-local-auth-hint {{if and (ne .Config.AuthPolicy "local_only") (ne .Config.AuthPolicy "chain")}}hidden{{end}} style="margin-bottom:0">
+            <strong>Local PostgreSQL Database Login enabled.</strong> VPN users sign in directly with bcrypt-hashed passwords managed under <em>VPN Users</em> — with static IPs, session limits, and exact deadline <code>Session-Timeout</code> enforcement. No external RADIUS or LDAP server is required for <em>Local Database only</em> mode.
+          </div>
+          <div class="alert alert-info full" data-ldap-auth-hint {{if and (ne .Config.AuthPolicy "ldap_only") (ne .Config.AuthPolicy "chain")}}hidden{{end}} style="margin-bottom:0">
+            <strong>LDAP / Active Directory / OpenLDAP.</strong> After setup completes, configure your LDAPS server URL, bind DN, and group filter under <em>LDAP / AD Client</em>.
+          </div>
+          <label data-radius-auth-fields {{if or (eq .Config.AuthPolicy "local_only") (eq .Config.AuthPolicy "ldap_only")}}hidden{{end}}>MFA experience
             <select name="radius_mfa_mode">
               <option value="phone_wait" {{if ne .Config.Radius.MFAMode "code"}}selected{{end}}>Approve on phone (push notification, no OTP/OK prompt)</option>
               <option value="code" {{if eq .Config.Radius.MFAMode "code"}}selected{{end}}>Verification code (Access-Challenge / OpenVPN CRV1)</option>
             </select>
           </label>
-          <label>RADIUS decision timeout (seconds)
+          <label data-radius-auth-fields {{if or (eq .Config.AuthPolicy "local_only") (eq .Config.AuthPolicy "ldap_only")}}hidden{{end}}>RADIUS decision timeout (seconds)
             <input type="number" name="radius_auth_timeout" value="{{.Config.Radius.AuthTimeoutSeconds}}" min="5" max="180"
               class="{{if fieldErr .FieldErrors "radius_auth_timeout"}}input-invalid{{end}}">
             <span class="field-hint">Recommended 65s to cover a 60s phone approval window.</span>
             {{if fieldErr .FieldErrors "radius_auth_timeout"}}<span class="field-error">{{fieldErr .FieldErrors "radius_auth_timeout"}}</span>{{end}}
           </label>
           <label class="checkbox-row full"><input type="checkbox" name="require_portal_user" {{if .Config.RequirePortalUser}}checked{{end}}> Require VPN user to be explicitly enabled in Portal</label>
-          <label class="checkbox-row"><input type="checkbox" name="radius_enabled" {{if .Config.Radius.Enabled}}checked{{end}}> Enable external RADIUS client</label>
-          <label class="checkbox-row"><input type="checkbox" name="radius_auth_only" {{if .Config.Radius.AuthenticationOnly}}checked{{end}}> Authentication only (skip accounting)</label>
-          <label>RADIUS Auth server (host:1812)
+          <label class="checkbox-row" data-radius-auth-fields {{if or (eq .Config.AuthPolicy "local_only") (eq .Config.AuthPolicy "ldap_only")}}hidden{{end}}><input type="checkbox" name="radius_enabled" {{if .Config.Radius.Enabled}}checked{{end}}> Enable external RADIUS client</label>
+          <label class="checkbox-row" data-radius-auth-fields {{if or (eq .Config.AuthPolicy "local_only") (eq .Config.AuthPolicy "ldap_only")}}hidden{{end}}><input type="checkbox" name="radius_auth_only" {{if .Config.Radius.AuthenticationOnly}}checked{{end}}> Authentication only (skip accounting)</label>
+          <label data-radius-auth-fields {{if or (eq .Config.AuthPolicy "local_only") (eq .Config.AuthPolicy "ldap_only")}}hidden{{end}}>RADIUS Auth server (host:1812)
             <input type="text" name="radius_auth_server" value="{{.Config.Radius.Authentication.Server}}" placeholder="10.10.10.124:1812">
           </label>
-          <label>RADIUS Auth shared secret
+          <label data-radius-auth-fields {{if or (eq .Config.AuthPolicy "local_only") (eq .Config.AuthPolicy "ldap_only")}}hidden{{end}}>RADIUS Auth shared secret
             <div class="pw-wrap">
               <input id="setup-rad-auth-sec" type="password" name="radius_auth_secret" placeholder="Shared secret">
               <button type="button" class="pw-toggle" data-toggle-password="setup-rad-auth-sec" aria-pressed="false" aria-label="Show RADIUS auth secret">Show</button>
             </div>
           </label>
-          <label>RADIUS Accounting server (host:1813)
+          <label data-radius-auth-fields {{if or (eq .Config.AuthPolicy "local_only") (eq .Config.AuthPolicy "ldap_only")}}hidden{{end}}>RADIUS Accounting server (host:1813)
             <input type="text" name="radius_acct_server" value="{{.Config.Radius.Accounting.Server}}" placeholder="10.10.10.124:1813">
           </label>
-          <label>RADIUS Accounting shared secret
+          <label data-radius-auth-fields {{if or (eq .Config.AuthPolicy "local_only") (eq .Config.AuthPolicy "ldap_only")}}hidden{{end}}>RADIUS Accounting shared secret
             <div class="pw-wrap">
               <input id="setup-rad-acct-sec" type="password" name="radius_acct_secret" placeholder="Shared secret">
               <button type="button" class="pw-toggle" data-toggle-password="setup-rad-acct-sec" aria-pressed="false" aria-label="Show RADIUS accounting secret">Show</button>
             </div>
           </label>
-          <label class="checkbox-row full"><input type="checkbox" name="das_enabled" {{if .Config.Radius.Disconnect.Enabled}}checked{{end}}> Enable RFC 5176 Disconnect-Message listener (UDP 3799)</label>
+          <label class="checkbox-row full"><input type="checkbox" name="das_enabled" {{if .Config.Radius.Disconnect.Enabled}}checked{{end}}> Enable local RFC 5176 Disconnect listener (UDP 3799 — enables 1-click portal disconnect)</label>
           <label>DAS listen address
             <input type="text" name="das_listen_addr" value="{{.Config.Radius.Disconnect.ListenAddr}}" placeholder=":3799">
           </label>
           <label>RFC 5176 DAS shared secret
             <div class="pw-wrap">
-              <input id="setup-das-sec" type="password" name="das_secret" placeholder="DAS shared secret">
+              <input id="setup-das-sec" type="password" name="das_secret" placeholder="Leave blank to auto-generate">
               <button type="button" class="pw-toggle" data-toggle-password="setup-das-sec" aria-pressed="false" aria-label="Show DAS secret">Show</button>
             </div>
           </label>
-          <label class="full">DAS allowed client IPs / CIDRs (required — fail-closed when empty)
+          <label class="full">DAS allowed client IPs / CIDRs (fail-closed when empty)
             <input type="text" name="das_allowed_clients" value="{{join .Config.Radius.Disconnect.AllowedClients ","}}" placeholder="127.0.0.1, 10.10.10.124">
           </label>
         </div>
@@ -251,6 +263,18 @@
               </select>
             </div>
           </label>
+          <div class="full">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+              <strong style="font-size:13px">Post-Quantum Security Profile (1-Click Preset)</strong>
+              {{if .Caps.PQCSupported}}<span class="badge badge-green">OpenSSL PQC Ready</span>{{else}}<span class="badge badge-amber">Classical OpenSSL detected</span>{{end}}
+            </div>
+            <div class="pill-bar">
+              <button type="button" class="pill {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-65"}}active{{end}}" data-preset-pqc="hybrid">Hybrid Recommended (ML-DSA-65 + ML-KEM-768)</button>
+              <button type="button" class="pill {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-87"}}active{{end}}" data-preset-pqc="cnsa2">CNSA 2.0 Max (ML-DSA-87 + ML-KEM-1024)</button>
+              <button type="button" class="pill {{if eq .Config.PKI.DefaultAlgorithm "SLH-DSA-SHA2-128s"}}active{{end}}" data-preset-pqc="slhdsa">Hash-Based (SLH-DSA)</button>
+              <button type="button" class="pill {{if eq .Config.PKI.DefaultAlgorithm "ED25519"}}active{{end}}" data-preset-pqc="classical">Classical (Ed25519)</button>
+            </div>
+          </div>
           <label class="full">TLS 1.3 key exchange groups
             <input type="text" name="ovpn_tls_groups" value="{{.Config.OpenVPN.TLSGroups}}"
               class="{{if fieldErr .FieldErrors "ovpn_tls_groups"}}input-invalid{{end}}">
@@ -261,13 +285,16 @@
           </label>
           <label>Default certificate algorithm
             <select name="pki_algorithm">
-              <option value="ML-DSA-65" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-65"}}selected{{end}}>ML-DSA-65 (FIPS 204 PQC - Recommended)</option>
-              <option value="ML-DSA-87" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-87"}}selected{{end}}>ML-DSA-87 (FIPS 204 Level 5)</option>
-              <option value="ML-DSA-44" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-44"}}selected{{end}}>ML-DSA-44 (FIPS 204 Compact)</option>
-              <option value="SLH-DSA-SHA2-128s" {{if eq .Config.PKI.DefaultAlgorithm "SLH-DSA-SHA2-128s"}}selected{{end}}>SLH-DSA-SHA2-128s (FIPS 205)</option>
+              <option value="ML-DSA-65" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-65"}}selected{{end}}>ML-DSA-65 (FIPS 204 Level 3 - Recommended)</option>
+              <option value="ML-DSA-87" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-87"}}selected{{end}}>ML-DSA-87 (FIPS 204 Level 5 - Maximum)</option>
+              <option value="ML-DSA-44" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-44"}}selected{{end}}>ML-DSA-44 (FIPS 204 Level 2 - Compact)</option>
+              <option value="SLH-DSA-SHA2-128s" {{if eq .Config.PKI.DefaultAlgorithm "SLH-DSA-SHA2-128s"}}selected{{end}}>SLH-DSA-SHA2-128s (FIPS 205 Hash-Based)</option>
+              <option value="SLH-DSA-SHAKE-256f" {{if eq .Config.PKI.DefaultAlgorithm "SLH-DSA-SHAKE-256f"}}selected{{end}}>SLH-DSA-SHAKE-256f (FIPS 205 Fast)</option>
               <option value="ED25519" {{if eq .Config.PKI.DefaultAlgorithm "ED25519"}}selected{{end}}>Ed25519 (Classical fallback)</option>
+              <option value="ECDSA-P384" {{if eq .Config.PKI.DefaultAlgorithm "ECDSA-P384"}}selected{{end}}>ECDSA P-384 (Classical fallback)</option>
             </select>
           </label>
+          <label class="checkbox-row full"><input type="checkbox" name="auto_init_pqc_ca" {{if .Caps.PQCSupported}}checked{{end}}> Initialize Root CA &amp; 2048-bit <code>tls-crypt</code> key automatically on setup completion (safe skip if already initialized)</label>
           <label>PKI organization
             <input type="text" name="pki_org" value="{{.Config.PKI.Organization}}">
           </label>
@@ -353,12 +380,25 @@
         <label>Authentication policy
           <select name="auth_policy" data-auth-policy-select>
             <option value="radius_only" {{if eq .Config.AuthPolicy "radius_only"}}selected{{end}}>RADIUS only (no LDAP or local fallback)</option>
-            <option value="chain" {{if eq .Config.AuthPolicy "chain"}}selected{{end}}>Ordered chain (RADIUS / LDAP / Local)</option>
+            <option value="local_only" {{if eq .Config.AuthPolicy "local_only"}}selected{{end}}>Local Database only (PostgreSQL users &amp; passwords)</option>
+            <option value="ldap_only" {{if eq .Config.AuthPolicy "ldap_only"}}selected{{end}}>LDAP / AD / OpenLDAP only (no fallback)</option>
+            <option value="chain" {{if eq .Config.AuthPolicy "chain"}}selected{{end}}>Ordered chain (RADIUS / LDAP / Local Database)</option>
           </select>
         </label>
         <label data-chain-only {{if ne .Config.AuthPolicy "chain"}}hidden{{end}}>Ordered chain sequence
           <input type="text" name="auth_order" value="{{join .Config.AuthOrder ","}}">
+          <span class="pill-bar" style="margin-top:6px">
+            <button type="button" class="pill" data-preset-chain="radius,local">RADIUS → Local</button>
+            <button type="button" class="pill" data-preset-chain="ldap,local">LDAP → Local</button>
+            <button type="button" class="pill" data-preset-chain="radius,ldap,local">All 3</button>
+          </span>
         </label>
+        <div class="alert alert-info full" data-local-auth-hint {{if and (ne .Config.AuthPolicy "local_only") (ne .Config.AuthPolicy "chain")}}hidden{{end}} style="margin-bottom:0">
+          <strong>Local PostgreSQL Database Login.</strong> Manage VPN user credentials, static IPs, and exact <code>Session-Timeout</code> limits under <em>VPN Users</em>. Test logins anytime via <em>Test Local Database VPN Login</em>.
+        </div>
+        <div class="alert alert-info full" data-ldap-auth-hint {{if and (ne .Config.AuthPolicy "ldap_only") (ne .Config.AuthPolicy "chain")}}hidden{{end}} style="margin-bottom:0">
+          <strong>LDAP / AD / OpenLDAP.</strong> Configure LDAPS connection details and group filters under <em>LDAP / AD Client</em>.
+        </div>
         <label class="checkbox-row full"><input type="checkbox" name="require_portal_user" {{if .Config.RequirePortalUser}}checked{{end}}> Require VPN user to be explicitly enabled in Portal</label>
         <label>Log level
           <select name="log_level">
@@ -374,42 +414,42 @@
     <div class="card mb">
       <div class="card-head"><h3>External RADIUS Client, MFA &amp; RFC 5176 DAS</h3></div>
       <div class="form-grid">
-        <label class="checkbox-row"><input type="checkbox" name="radius_enabled" {{if .Config.Radius.Enabled}}checked{{end}}> Enable external RADIUS client</label>
-        <label class="checkbox-row"><input type="checkbox" name="radius_auth_only" {{if .Config.Radius.AuthenticationOnly}}checked{{end}}> Authentication only (skip accounting)</label>
-        <label>MFA experience
+        <label class="checkbox-row" data-radius-auth-fields {{if or (eq .Config.AuthPolicy "local_only") (eq .Config.AuthPolicy "ldap_only")}}hidden{{end}}><input type="checkbox" name="radius_enabled" {{if .Config.Radius.Enabled}}checked{{end}}> Enable external RADIUS client</label>
+        <label class="checkbox-row" data-radius-auth-fields {{if or (eq .Config.AuthPolicy "local_only") (eq .Config.AuthPolicy "ldap_only")}}hidden{{end}}><input type="checkbox" name="radius_auth_only" {{if .Config.Radius.AuthenticationOnly}}checked{{end}}> Authentication only (skip accounting)</label>
+        <label data-radius-auth-fields {{if or (eq .Config.AuthPolicy "local_only") (eq .Config.AuthPolicy "ldap_only")}}hidden{{end}}>MFA experience
           <select name="radius_mfa_mode">
             <option value="phone_wait" {{if ne .Config.Radius.MFAMode "code"}}selected{{end}}>Approve on phone (push notification, no OTP/OK prompt)</option>
             <option value="code" {{if eq .Config.Radius.MFAMode "code"}}selected{{end}}>Verification code (Access-Challenge / OpenVPN CRV1)</option>
           </select>
         </label>
-        <label>RADIUS decision timeout (seconds)
+        <label data-radius-auth-fields {{if or (eq .Config.AuthPolicy "local_only") (eq .Config.AuthPolicy "ldap_only")}}hidden{{end}}>RADIUS decision timeout (seconds)
           <input type="number" name="radius_auth_timeout" value="{{.Config.Radius.AuthTimeoutSeconds}}" min="5" max="180">
         </label>
-        <label>RADIUS Auth server (host:1812)
+        <label data-radius-auth-fields {{if or (eq .Config.AuthPolicy "local_only") (eq .Config.AuthPolicy "ldap_only")}}hidden{{end}}>RADIUS Auth server (host:1812)
           <input type="text" name="radius_auth_server" value="{{.Config.Radius.Authentication.Server}}">
         </label>
-        <label><span class="label-row"><span>RADIUS Auth secret</span>{{if .HasAuthSecret}}<span class="badge badge-green">Stored</span>{{end}}</span>
+        <label data-radius-auth-fields {{if or (eq .Config.AuthPolicy "local_only") (eq .Config.AuthPolicy "ldap_only")}}hidden{{end}}><span class="label-row"><span>RADIUS Auth secret</span>{{if .HasAuthSecret}}<span class="badge badge-green">Stored</span>{{end}}</span>
           <div class="pw-wrap">
             <input id="cfg-rad-auth-sec" type="password" name="radius_auth_secret" placeholder="{{if .HasAuthSecret}}Leave blank to keep stored secret{{else}}Shared secret{{end}}">
             <button type="button" class="pw-toggle" data-toggle-password="cfg-rad-auth-sec" aria-pressed="false" aria-label="Show RADIUS auth secret">Show</button>
           </div>
         </label>
-        <label>RADIUS Accounting server (host:1813)
+        <label data-radius-auth-fields {{if or (eq .Config.AuthPolicy "local_only") (eq .Config.AuthPolicy "ldap_only")}}hidden{{end}}>RADIUS Accounting server (host:1813)
           <input type="text" name="radius_acct_server" value="{{.Config.Radius.Accounting.Server}}">
         </label>
-        <label><span class="label-row"><span>RADIUS Accounting secret</span>{{if .HasAcctSecret}}<span class="badge badge-green">Stored</span>{{end}}</span>
+        <label data-radius-auth-fields {{if or (eq .Config.AuthPolicy "local_only") (eq .Config.AuthPolicy "ldap_only")}}hidden{{end}}><span class="label-row"><span>RADIUS Accounting secret</span>{{if .HasAcctSecret}}<span class="badge badge-green">Stored</span>{{end}}</span>
           <div class="pw-wrap">
             <input id="cfg-rad-acct-sec" type="password" name="radius_acct_secret" placeholder="{{if .HasAcctSecret}}Leave blank to keep stored secret{{else}}Shared secret{{end}}">
             <button type="button" class="pw-toggle" data-toggle-password="cfg-rad-acct-sec" aria-pressed="false" aria-label="Show RADIUS accounting secret">Show</button>
           </div>
         </label>
-        <label class="checkbox-row full"><input type="checkbox" name="das_enabled" {{if .Config.Radius.Disconnect.Enabled}}checked{{end}}> Enable RFC 5176 Disconnect-Message listener (UDP 3799)</label>
+        <label class="checkbox-row full"><input type="checkbox" name="das_enabled" {{if .Config.Radius.Disconnect.Enabled}}checked{{end}}> Enable local RFC 5176 Disconnect listener (UDP 3799 — enables 1-click portal disconnect)</label>
         <label>DAS listen address (UDP)
           <input type="text" name="das_listen_addr" value="{{.Config.Radius.Disconnect.ListenAddr}}">
         </label>
         <label><span class="label-row"><span>RFC 5176 DAS secret</span>{{if .HasDASSecret}}<span class="badge badge-green">Stored</span>{{end}}</span>
           <div class="pw-wrap">
-            <input id="cfg-das-sec" type="password" name="das_secret" placeholder="{{if .HasDASSecret}}Leave blank to keep stored secret{{else}}DAS secret{{end}}">
+            <input id="cfg-das-sec" type="password" name="das_secret" placeholder="{{if .HasDASSecret}}Leave blank to keep stored secret{{else}}Leave blank to auto-generate{{end}}">
             <button type="button" class="pw-toggle" data-toggle-password="cfg-das-sec" aria-pressed="false" aria-label="Show DAS secret">Show</button>
           </div>
         </label>
@@ -452,6 +492,18 @@
             </select>
           </div>
         </label>
+        <div class="full">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+            <strong style="font-size:13px">Post-Quantum Security Profile (1-Click Preset)</strong>
+            {{if .Caps.PQCSupported}}<span class="badge badge-green">OpenSSL PQC Ready</span>{{else}}<span class="badge badge-amber">Classical OpenSSL detected</span>{{end}}
+          </div>
+          <div class="pill-bar">
+            <button type="button" class="pill {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-65"}}active{{end}}" data-preset-pqc="hybrid">Hybrid Recommended (ML-DSA-65 + ML-KEM-768)</button>
+            <button type="button" class="pill {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-87"}}active{{end}}" data-preset-pqc="cnsa2">CNSA 2.0 Max (ML-DSA-87 + ML-KEM-1024)</button>
+            <button type="button" class="pill {{if eq .Config.PKI.DefaultAlgorithm "SLH-DSA-SHA2-128s"}}active{{end}}" data-preset-pqc="slhdsa">Hash-Based (SLH-DSA)</button>
+            <button type="button" class="pill {{if eq .Config.PKI.DefaultAlgorithm "ED25519"}}active{{end}}" data-preset-pqc="classical">Classical (Ed25519)</button>
+          </div>
+        </div>
         <label class="full">TLS 1.3 key exchange groups
           <input type="text" name="ovpn_tls_groups" value="{{.Config.OpenVPN.TLSGroups}}">
         </label>
@@ -460,11 +512,13 @@
         </label>
         <label>Default certificate algorithm
           <select name="pki_algorithm">
-            <option value="ML-DSA-65" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-65"}}selected{{end}}>ML-DSA-65 (FIPS 204 PQC - Recommended)</option>
-            <option value="ML-DSA-87" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-87"}}selected{{end}}>ML-DSA-87 (FIPS 204 Level 5)</option>
-            <option value="ML-DSA-44" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-44"}}selected{{end}}>ML-DSA-44 (FIPS 204 Compact)</option>
-            <option value="SLH-DSA-SHA2-128s" {{if eq .Config.PKI.DefaultAlgorithm "SLH-DSA-SHA2-128s"}}selected{{end}}>SLH-DSA-SHA2-128s (FIPS 205)</option>
+            <option value="ML-DSA-65" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-65"}}selected{{end}}>ML-DSA-65 (FIPS 204 Level 3 - Recommended)</option>
+            <option value="ML-DSA-87" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-87"}}selected{{end}}>ML-DSA-87 (FIPS 204 Level 5 - Maximum)</option>
+            <option value="ML-DSA-44" {{if eq .Config.PKI.DefaultAlgorithm "ML-DSA-44"}}selected{{end}}>ML-DSA-44 (FIPS 204 Level 2 - Compact)</option>
+            <option value="SLH-DSA-SHA2-128s" {{if eq .Config.PKI.DefaultAlgorithm "SLH-DSA-SHA2-128s"}}selected{{end}}>SLH-DSA-SHA2-128s (FIPS 205 Hash-Based)</option>
+            <option value="SLH-DSA-SHAKE-256f" {{if eq .Config.PKI.DefaultAlgorithm "SLH-DSA-SHAKE-256f"}}selected{{end}}>SLH-DSA-SHAKE-256f (FIPS 205 Fast)</option>
             <option value="ED25519" {{if eq .Config.PKI.DefaultAlgorithm "ED25519"}}selected{{end}}>Ed25519 (Classical fallback)</option>
+            <option value="ECDSA-P384" {{if eq .Config.PKI.DefaultAlgorithm "ECDSA-P384"}}selected{{end}}>ECDSA P-384 (Classical fallback)</option>
           </select>
         </label>
         <label>PKI organization

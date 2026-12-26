@@ -47,10 +47,11 @@
           <label>CA Common Name <input type="text" name="common_name" value="OpenVPN PQC Root CA" required></label>
           <label>Signature Algorithm
             <select name="algorithm">
-              <option value="ML-DSA-65" selected>ML-DSA-65 (FIPS 204 PQC - Recommended)</option>
-              <option value="ML-DSA-87">ML-DSA-87 (FIPS 204 PQC - Level 5)</option>
-              <option value="ML-DSA-44">ML-DSA-44 (FIPS 204 PQC - Level 2)</option>
-              <option value="SLH-DSA-SHA2-128s">SLH-DSA-SHA2-128s (FIPS 205 PQC)</option>
+              <option value="ML-DSA-65" selected>ML-DSA-65 (FIPS 204 PQC - Level 3, Recommended)</option>
+              <option value="ML-DSA-87">ML-DSA-87 (FIPS 204 PQC - Level 5, Maximum)</option>
+              <option value="ML-DSA-44">ML-DSA-44 (FIPS 204 PQC - Level 2, Compact)</option>
+              <option value="SLH-DSA-SHA2-128s">SLH-DSA-SHA2-128s (FIPS 205 Hash-Based PQC)</option>
+              <option value="SLH-DSA-SHAKE-256f">SLH-DSA-SHAKE-256f (FIPS 205 Hash-Based PQC)</option>
               <option value="ED25519">Ed25519 (Classical Fallback)</option>
               <option value="ECDSA-P384">ECDSA P-384 (Classical Fallback)</option>
             </select>
@@ -81,7 +82,9 @@
             <option value="ML-DSA-87">ML-DSA-87 (FIPS 204 PQC)</option>
             <option value="ML-DSA-44">ML-DSA-44 (FIPS 204 PQC)</option>
             <option value="SLH-DSA-SHA2-128s">SLH-DSA-SHA2-128s (FIPS 205 PQC)</option>
+            <option value="SLH-DSA-SHAKE-256f">SLH-DSA-SHAKE-256f (FIPS 205 PQC)</option>
             <option value="ED25519">Ed25519 (Classical)</option>
+            <option value="ECDSA-P384">ECDSA P-384 (Classical)</option>
           </select>
         </label>
         <label>Common Name <input type="text" name="common_name" placeholder="alice or vpn.example.com" required></label>

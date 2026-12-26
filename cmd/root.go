@@ -168,26 +168,51 @@ func newServeCmd() *cobra.Command {
 					}
 				}
 			}()
-			if cfg.OpenVPN.InterimSyncSeconds > 0 && cfg.OpenVPN.ManagementAddress != "" {
-				go func() {
-					interval := time.Duration(cfg.OpenVPN.InterimSyncSeconds) * time.Second
-					if interval < 5*time.Second {
-						interval = 5 * time.Second
+			// Always-on deadline-driven Session-Timeout enforcer (decoupled from InterimSyncSeconds, hot-reload aware).
+			go func() {
+				timer := time.NewTimer(500 * time.Millisecond)
+				defer timer.Stop()
+				for {
+					select {
+					case <-syncCtx.Done():
+						return
+					case <-timer.C:
+						wait, err := plug.EnforceSessionTimeouts(syncCtx)
+						if err != nil {
+							log.Debugf("session-timeout-enforcer: %v", err)
+						}
+						if wait <= 0 {
+							wait = 500 * time.Millisecond
+						}
+						timer.Reset(wait)
 					}
-					ticker := time.NewTicker(interval)
-					defer ticker.Stop()
-					for {
-						select {
-						case <-syncCtx.Done():
-							return
-						case <-ticker.C:
-							if err := plug.SyncInterimSessions(syncCtx); err != nil {
-								log.Debugf("interim-sync: %v", err)
-							}
+				}
+			}()
+			// Dynamic Interim-Update syncer (re-reads InterimSyncSeconds & management config on every cycle for hot-reload).
+			go func() {
+				for {
+					intervalSec, mgmtOK := plug.InterimSyncConfig()
+					wait := 2 * time.Second
+					if intervalSec > 0 && mgmtOK {
+						wait = time.Duration(intervalSec) * time.Second
+						if wait < 5*time.Second {
+							wait = 5 * time.Second
 						}
 					}
-				}()
-			}
+					timer := time.NewTimer(wait)
+					select {
+					case <-syncCtx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+					if intervalSec > 0 && mgmtOK {
+						if err := plug.SyncInterimSessions(syncCtx); err != nil {
+							log.Debugf("interim-sync: %v", err)
+						}
+					}
+				}
+			}()
 
 			if cfg.Portal.Enabled {
 				go func() {

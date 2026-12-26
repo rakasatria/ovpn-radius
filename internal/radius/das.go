@@ -38,9 +38,36 @@ type DASServer struct {
 	acctClient   *Client
 	packetServer *radius.PacketServer
 
-	replayMu sync.Mutex
-	seenReqs map[string]time.Time
-	acctWG   sync.WaitGroup
+	replayMu         sync.Mutex
+	seenReqs         map[string]time.Time
+	acctWG           sync.WaitGroup
+	closureMaxChecks int
+	closurePollDelay time.Duration
+}
+
+// SetClosureVerifyPolicy overrides the bounded ConfirmClientClosed polling parameters.
+func (s *DASServer) SetClosureVerifyPolicy(maxChecks int, pollDelay time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if maxChecks > 0 {
+		s.closureMaxChecks = maxChecks
+	}
+	if pollDelay > 0 {
+		s.closurePollDelay = pollDelay
+	}
+}
+
+func (s *DASServer) closurePolicy() (int, time.Duration) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	mc, pd := s.closureMaxChecks, s.closurePollDelay
+	if mc <= 0 {
+		mc = 15
+	}
+	if pd <= 0 {
+		pd = 50 * time.Millisecond
+	}
+	return mc, pd
 }
 
 func NewDASServer(
@@ -54,12 +81,14 @@ func NewDASServer(
 		dasCfg.ReplayWindowSeconds = 300
 	}
 	s := &DASServer{
-		cfg:        dasCfg,
-		serverInfo: serverInfo,
-		store:      st,
-		killer:     killer,
-		acctClient: acctClient,
-		seenReqs:   make(map[string]time.Time),
+		cfg:              dasCfg,
+		serverInfo:       serverInfo,
+		store:            st,
+		killer:           killer,
+		acctClient:       acctClient,
+		seenReqs:         make(map[string]time.Time),
+		closureMaxChecks: 15,
+		closurePollDelay: 50 * time.Millisecond,
 	}
 	s.packetServer = &radius.PacketServer{
 		Addr:         dasCfg.ListenAddr,
@@ -382,7 +411,7 @@ func (s *DASServer) handleDisconnectRequest(w radius.ResponseWriter, r *radius.R
 		verifyErr := openvpn.ConfirmClientClosed(ctx, killer, openvpn.ClientTarget{
 			Username:       username,
 			VirtualAddress: framedIP,
-		}, 3, 35*time.Millisecond)
+		}, 3, 50*time.Millisecond)
 		if verifyErr != nil {
 			log.Warnf("rfc5176-das: failed to confirm live tunnel closure for user=%q ip=%q: %v", username, framedIP, verifyErr)
 			resp := r.Response(radius.CodeDisconnectNAK)
@@ -401,7 +430,11 @@ func (s *DASServer) handleDisconnectRequest(w radius.ResponseWriter, r *radius.R
 	confirmedClosed := 0
 	unconfirmedFailures := 0
 	var lastErr error
+	maxChecks, pollDelay := s.closurePolicy()
 	for _, sess := range sessions {
+		if s.store != nil {
+			_ = s.store.SetSessionPendingTerminateCause(ctx, sess.AcctSessionID, "Admin-Reset")
+		}
 		n, err := killer.DisconnectClient(ctx, sess.OpenVPNCID, sess.Username, sess.ClientID, sess.FramedIP)
 		if err != nil {
 			lastErr = err
@@ -414,13 +447,31 @@ func (s *DASServer) handleDisconnectRequest(w radius.ResponseWriter, r *radius.R
 			continue
 		}
 
-		// Require positive evidence of closure from OpenVPN status 2 before ACK, StopSession, or Accounting-Stop!
-		verifyErr := openvpn.ConfirmClientClosed(ctx, killer, openvpn.ClientTarget{
+		// Require positive evidence of closure from OpenVPN status 3 before ACK, StopSession, or Accounting-Stop!
+		target := openvpn.ClientTarget{
 			ClientID:       sess.OpenVPNCID,
 			RealAddress:    sess.ClientID,
 			VirtualAddress: sess.FramedIP,
 			Username:       sess.Username,
-		}, 3, 35*time.Millisecond)
+		}
+		stage1Checks := 3
+		if maxChecks < stage1Checks {
+			stage1Checks = maxChecks
+		}
+		verifyErr := openvpn.ConfirmClientClosed(ctx, killer, target, stage1Checks, pollDelay)
+		// Stage 2: OpenVPN 2.6.14 client-kill schedules exit (~2-3s); issue targeted `kill <realAddr>` to close promptly.
+		if verifyErr != nil && maxChecks > stage1Checks {
+			if sess.ClientID != "" {
+				if directKiller, ok := killer.(interface {
+					KillByTarget(context.Context, string) error
+				}); ok {
+					if err := directKiller.KillByTarget(ctx, sess.ClientID); err != nil {
+						log.Debugf("rfc5176-das: targeted kill fallback for %s (%s): %v", sess.AcctSessionID, sess.ClientID, err)
+					}
+				}
+			}
+			verifyErr = openvpn.ConfirmClientClosed(ctx, killer, target, maxChecks-stage1Checks, pollDelay)
+		}
 		if verifyErr != nil {
 			lastErr = verifyErr
 			unconfirmedFailures++
@@ -433,10 +484,17 @@ func (s *DASServer) handleDisconnectRequest(w radius.ResponseWriter, r *radius.R
 		if elapsed := int64(time.Since(sess.StartTime).Seconds()); elapsed > duration {
 			duration = elapsed
 		}
+		won := true
+		finalSess := sess
 		if s.store != nil {
-			_ = s.store.StopSession(ctx, sess.AcctSessionID, duration, sess.InputOctets, sess.OutputOctets, "Admin-Reset")
+			var terr error
+			var updated *store.Session
+			won, updated, terr = s.store.TransitionActiveSessionToStopped(ctx, sess.AcctSessionID, duration, sess.InputOctets, sess.OutputOctets, "Admin-Reset")
+			if terr == nil && updated != nil {
+				finalSess = *updated
+			}
 		}
-		if acctClient != nil {
+		if won && !finalSess.AcctStartPending && acctClient != nil {
 			s.acctWG.Add(1)
 			go func(ac *Client, cs store.Session, dur int64) {
 				defer s.acctWG.Done()
@@ -456,7 +514,7 @@ func (s *DASServer) handleDisconnectRequest(w radius.ResponseWriter, r *radius.R
 				}); err != nil {
 					log.Warnf("rfc5176-das: failed to send Accounting-Stop for %s: %v", cs.AcctSessionID, err)
 				}
-			}(acctClient, sess, duration)
+			}(acctClient, finalSess, duration)
 		}
 	}
 
