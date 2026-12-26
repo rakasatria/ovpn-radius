@@ -12,11 +12,7 @@ A **single-binary** Go solution for **[OpenVPN 2.x Community Edition (latest)](h
 
 ---
 
-## Architecture Diagram (Archify)
-
-Generated with **[Archify](https://github.com/tt-a1i/archify)**:
-- Interactive standalone diagram (search, dark/light toggle, trace paths, Semantic Passport): [`docs/architecture.html`](docs/architecture.html)
-- Static SVG: [`docs/architecture.svg`](docs/architecture.svg)
+## Architecture Diagram
 
 ![ovpn-radius Architecture Diagram](radius-diagram.png)
 
@@ -213,10 +209,6 @@ management 127.0.0.1 7505
 1. Open **Sessions & RFC 5176** (or the user's **Client Detail** page) to inspect live tunnels (`Acct-Session-Id`, VPN IP, real IP, start time, traffic counters, and safe audit logs).
 2. Click **Disconnect (RFC 5176)** on a single session (or **Disable VPN** / **Archive** on a user) to send a signed `Disconnect-Request` to UDP `:3799`.
 3. `ovpn-radius` kills **only** the matching live OpenVPN tunnel, confirms via Management `status 3` that the tunnel is gone, sends RADIUS `Accounting-Stop` (`Admin-Reset`), and displays **`Disconnect-ACK`** while all other connected users stay online.
-
-### 5. How to View the Interactive Archify Architecture Diagram
-
-Open [`docs/architecture.html`](docs/architecture.html) directly in any browser (works 100% offline) to search nodes, click any component to inspect its security contract, trace upstream/downstream request paths, or toggle Dark/Light mode.
 
 ---
 
