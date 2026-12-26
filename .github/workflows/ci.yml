@@ -5,13 +5,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   test-and-build:
-    name: Test, Vet & Cross-Compile
+    name: Test, Vet & Build Static Binaries
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -34,11 +35,28 @@ jobs:
       - name: Run unit and integration tests with race detector
         run: go test -v -race -coverprofile=coverage.out ./...
 
-      - name: Cross-compile Linux amd64 & arm64 binaries
+      - name: Cross-compile static single binaries
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/ovpn-radius-linux-amd64 .
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/ovpn-radius-linux-arm64 .
+          mkdir -p dist
+          VERSION="sha-${GITHUB_SHA::7}"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath \
+              -ldflags="-s -w -X gss.co.id/ovpn-radius/cmd.version=${VERSION}" \
+              -o "dist/ovpn-radius-${GOOS}-${GOARCH}" .
+          done
+          cp deploy/systemd/ovpn-radius.service dist/
+          cp deploy/systemd/env.example dist/
+          (cd dist && sha256sum ovpn-radius-* ovpn-radius.service env.example > SHA256SUMS.txt)
           ls -lh dist/
+
+      - name: Upload static binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ovpn-radius-binaries
+          path: dist/*
+          retention-days: 30
 
       - name: Upload coverage report
         uses: actions/upload-artifact@v4

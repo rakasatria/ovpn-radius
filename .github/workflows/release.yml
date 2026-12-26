@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release version tag (e.g. v2.0.0)"
+        required: true
+        type: string
 
 permissions: {}
 
@@ -19,12 +25,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Validate release tag format
+      - name: Resolve and validate release tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid semver tag: ${GITHUB_REF_NAME}" >&2
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid semver tag: ${TAG}" >&2
             exit 1
           fi
+          echo "value=${TAG}" >> "${GITHUB_OUTPUT}"
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -35,22 +46,33 @@ jobs:
       - name: Run tests
         run: go test -race ./...
 
-      - name: Build release artifacts
+      - name: Build release binaries and checksums
+        env:
+          VERSION: ${{ steps.tag.outputs.value }}
         run: |
           mkdir -p dist
-          VERSION="${GITHUB_REF_NAME}"
-          for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath \
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath \
               -ldflags="-s -w -X gss.co.id/ovpn-radius/cmd.version=${VERSION}" \
-              -o "dist/ovpn-radius-linux-${arch}" .
+              -o "dist/ovpn-radius-${GOOS}-${GOARCH}" .
           done
           cp deploy/systemd/ovpn-radius.service dist/
           cp deploy/systemd/env.example dist/
-          (cd dist && sha256sum ovpn-radius-linux-* ovpn-radius.service env.example > SHA256SUMS.txt)
+          (cd dist && sha256sum ovpn-radius-* ovpn-radius.service env.example > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload release binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ovpn-radius-release-${{ steps.tag.outputs.value }}
+          path: dist/*
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.tag.outputs.value }}
           files: dist/*
           generate_release_notes: true
 
@@ -97,7 +119,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           build-args: |
-            VERSION=${{ github.ref_name }}
+            VERSION=${{ inputs.tag || github.ref_name }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
